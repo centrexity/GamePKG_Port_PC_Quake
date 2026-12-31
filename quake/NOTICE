@@ -1,0 +1,10 @@
+Quake engine port (id Tech 2): based on Quake (1996) by id Software, Inc.
+Upstream reference: https://github.com/id-Software/Quake
+License: GNU General Public License, Version 2 (GPL-2.0); see LICENSE.
+
+No copyrighted Quake game data (PAK0.PAK, PAK1.PAK, maps, textures, models,
+sounds, or progs.dat) is included. Players supply their own legitimate Quake
+PAK files at runtime.
+
+Thumbnail artwork (thumbnail.png): original procedural geometric emblem created
+for this GamePKG port; contains no original id Software artwork.

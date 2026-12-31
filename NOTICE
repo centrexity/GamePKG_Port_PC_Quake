@@ -1,0 +1,15 @@
+GamePKG Port: PC - Quake (com.gamepkg.quake)
+
+Upstream engine & game architecture reference:
+- Quake (1996, id Tech 2) by id Software, Inc.
+- Upstream repository: https://github.com/id-Software/Quake
+- Upstream license: GNU General Public License, Version 2 (GPL-2.0)
+- The pure-Rust Quake engine port under quake/ retains GPL-2.0 licensing; see
+  quake/LICENSE, quake/NOTICE, and quake/CREDITS.md.
+
+Centrexity / GamePKG packaging, documentation, and development harness additions:
+- Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+No copyrighted Quake game data (PAK0.PAK, PAK1.PAK, maps, textures, models,
+sounds, or progs.dat) is included in this repository. Players supply their own
+legitimate Quake data files at runtime.

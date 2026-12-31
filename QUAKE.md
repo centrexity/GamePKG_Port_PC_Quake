@@ -1,0 +1,83 @@
+# Quake for GamePKG
+
+A 100% pure-Rust native port of **Quake (1996, id Tech 2)** to GamePKG using the
+audited GamePKG 0.5.x native-services SDK (`game_main`) only. The packaged guest
+crate ([quake/source/](quake/source/)) carries zero Cargo dependencies, zero C/C++,
+zero `unsafe`, zero macros/closures/function pointers/dynamic dispatch, and no
+host-owned engine.
+
+Players supply their own original PC `PAK0.PAK` (shareware or registered) via a
+signed read-only ROM grant (and optional `PAK1.PAK`), read in place with zero
+extraction. No Quake PAK files or extracted copyrighted assets are included.
+
+## Build and Run
+
+```sh
+gamepkg keygen -o /path/to/private/creator.key
+gamepkg pack quake -o /path/to/quake.gamepkg --key /path/to/private/creator.key
+gamepkg verify /path/to/quake.gamepkg
+gamepkg install /path/to/quake.gamepkg --trust-creator
+gamepkg build com.gamepkg.quake --optimized
+gamepkg run com.gamepkg.quake --rom /path/to/PAK0.PAK --render-scale 2
+```
+
+Supported GamePKG launch options (CLI or `gamepkg configure-graphics` / GUI):
+- `--render-scale 1|2|3|4`: true internal 3D & 2D resolution scaling (`320x200`,
+  `640x400`, `960x600`, `1280x800`; default `2`).
+- `--windowed` / `--fullscreen`: initial window mode (independently resizable
+  window preserving aspect ratio).
+- `--aspect-ratio 4:3|16:9`: 4:3 classic aspect ratio (default) or 16:9 widescreen
+  presentation.
+- `--antialiasing off|fxaa|smaa`: crisp nearest-neighbor (`off`, default) or
+  linear presentation filtering.
+
+## Controls & Hotkeys
+
+- **Stats overlay:** `` ` `` (backtick) toggles the live performance overlay
+  (frame render time, FPS, frame/tick counters, internal resolution/scale, and
+  window size). Use `Shift+\`` or `F12` to toggle the in-game Quake console when
+  desired, or bind via console `bind`.
+- **Fullscreen:** `Alt+Enter` toggles fullscreen.
+- **Quit immediately:** `Alt+F4` exits cleanly.
+- **Keyboard:** `W`/`A`/`S`/`D` and Arrow keys move/strafe/turn, `Space` jumps,
+  `Ctrl`/Left Mouse fires, `1`–`8` select weapons, `Escape` opens/closes the Quake
+  menu, `Tab` shows scores/status, and keys are rebindable via the Quake `bind`
+  command.
+- **Mouse:** Full relative mouse-look (yaw + pitch) when focused, left button
+  fires, right button jumps/moves forward, middle button configurable.
+- **Controller:** D-pad / left stick moves and strafes, right stick looks
+  (yaw + pitch), triggers/face buttons fire, jump, cycle weapons, open menu, and
+  confirm. Keyboard, mouse, and gamepad inputs merge non-destructively.
+
+## Architecture
+
+- **Guest package (`quake/`):** Pure dependency-free Rust library (`quake/source/`)
+  exporting `pub fn game_main()`. All host I/O goes through GamePKG's injected
+  `gamepkg` module (`grants`, `file_rom_view`, `file_read`, `file_open`/`file_write`/
+  `file_replace`, `launch_settings`, `window_state`, `fullscreen`, `cursor_visible`/
+  `cursor_locked`, `image_create`/`present`/`image_release`, `audio`, `input_events`,
+  `gamepad`, `monotonic`, `wait_until`, `network`, `diagnostic_bytes`, and
+  compile-time `simd_f32x8_*` / `simd_u32x8_*` helpers).
+- **Rendering:** SIMD-accelerated 1x–4x software renderer implementing Quake's
+  palette/colormap lighting, BSP v29 PVS/frustum traversal, lightmapped world and
+  brush models, perspective-correct texture mapping with Z-buffer, alias MDL
+  models, SPR sprites, scrolling sky & turbulent water warp, and 2D HUD/console/
+  menus. Designed cleanly so a future Vulkan `native_runtime.graphics` Slang
+  backend can share the exact scene/visibility/asset layers.
+- **Audio:** Authentic Quake 48 kHz stereo PCM16 software mixer using GamePKG's
+  compile-time SIMD helpers (`simd_f32x8_*` / `simd_u32x8_*`) in hot mixing and
+  conversion loops.
+- **Networking:** Quake's UDP client/server protocol wired to GamePKG's signed
+  `network = true` UDP service (opcodes 10–13), operating cleanly offline when
+  networking is disabled.
+- **Dev harness & tests (`dev/`):** Separate workspace crate (never packed in
+  `quake/`) hosting `quake-dev` headless verification and unit/differential tests.
+
+## Verification Status
+
+See [PLAN.md](PLAN.md) for per-milestone verification results and open items.
+Features are never marked verified until backed by passing tests and a clean
+`gamepkg pack` / `gamepkg verify` / `gamepkg install` / `gamepkg build --optimized`
+run.
+
+Upstream engine reference: https://github.com/id-Software/Quake

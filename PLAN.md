@@ -1,0 +1,174 @@
+# Quake (1996, id Tech 2) Native-Services Port — Plan
+
+## Goal
+
+Build a 100% pure-Rust, dependency-free, safe native port of **Quake (1996, id Tech 2)**
+for **GamePKG** (`com.gamepkg.quake`) using only the audited GamePKG 0.5.x
+`native_services` SDK (`game_main`).
+
+## Upstream Behaviour Reference
+
+- **id Software Quake (`WinQuake` / `QW`):** https://github.com/id-Software/Quake (GPL-2.0)
+- All engine subsystems (PAK, WAD2, LMP, BSP v29, MDL v6, SPR v1, QuakeC `progs.dat`
+  VM v6, cvar/cmd, physics/SV/CL, protocol/DEM, 48 kHz sound mixer, UDP networking)
+  are original safe Rust implementations matching id Tech 2 semantics without C/C++
+  FFI or emulation.
+- Never commit `PAK0.PAK`, `PAK1.PAK`, extracted Quake assets, saves, private
+  signing keys, or verification dumps.
+
+## GamePKG 0.5.x Host Contract & AST Admission Rules
+
+All source files under `quake/source/src/` are scanned by `GamePKG/src/source.rs`
+(`gamepkg-source-scan-v2`) and `GamePKG/src/portability.rs`:
+
+1. **Zero Cargo dependencies:** `source/Cargo.toml` has `build = false` and no
+   `[dependencies]`; `source/Cargo.lock` is root-only and its exact SHA-256 is
+   pinned in `quake/manifest.toml` (`lockfile_sha256`).
+2. **Entry point:** `native_services = true`, `native_service_entry = "game_main"`,
+   exporting `pub fn game_main()`. Never use retired `game_tick`.
+3. **Strict AST restrictions (zero exceptions in `quake/source/src/`):**
+   - Zero `unsafe`, zero `extern`, zero C/C++ FFI, zero raw pointers.
+   - Zero attributes (`#[...]`) including `#[derive(...)]`, `#[inline]`, `#[allow(...)]`,
+     and `///` doc comments (use plain `//` comments only).
+   - Zero macros (`vec!`, `format!`, `println!`, `assert!`, `matches!`, `macro_rules!`,
+     `include_bytes!`, `include_str!`, `include!`).
+   - Zero closures, zero bare function pointers, zero `type` aliases, zero `trait`
+     declarations, zero trait bounds, zero `dyn Trait` / `impl Trait`, zero indirect calls.
+   - Zero `use ... as ...` renames or `use ...::*` globs.
+   - Multi-segment enum unit variant paths (`Enum::VARIANT`) must use ALL_UPPERCASE
+     identifiers (`A-Z`, `0-9`, `_`).
+   - Never use reserved identifiers (`fs`, `io`, `os`, `thread`, `net`, `process`,
+     `env`, `libc`, `unsafe`, `extern`, `include*`, `__gamepkg_*`) anywhere—our
+     networking module is named `qnet`.
+   - Never reuse a function name as a local variable binding.
+   - Explicit endian conversions must use fixed-width qualified forms
+     (`u32::from_le_bytes(...)`, `i16::to_le_bytes(...)`, never `.to_le_bytes()`
+     method calls and never `to_ne_bytes`/`isize`/`size_of`).
+   - Keep every `.rs` file well under the 131,072-token budget, 64 nesting depth,
+     and 2,048 expression-complexity budget.
+4. **User-supplied data (`PAK0.PAK` / `PAK1.PAK`):**
+   - `quake/manifest.toml` declares `[[roms]]` with `id = "quake_pak0"` so both
+     Shareware (`PAK0.PAK` alone) and Registered Quake launch cleanly on Linux and
+     Windows (GamePKG requires every declared `[[roms]]` entry at launch).
+   - At runtime, `runtime.rs` mounts every kind-3 ROM grant in order (supporting
+     both `PAK0.PAK` and any additional supplied PAK grant) via `file_rom_view` /
+     `file_read` in place with zero extraction.
+   - `dev/quake-dev` accepts `--pak0 <path>` and optional `--pak1 <path>`.
+
+## Rendering Strategy Decision
+
+**Chosen path: SIMD-accelerated 1x–4x software renderer first, with a clean boundary
+for a future GamePKG 0.5.0 `native_runtime.graphics` Vulkan Slang upgrade.**
+
+Rationale:
+- Reaches full authentic Quake visual parity fast (exact `palette.lmp` + `colormap.lmp`
+  indexed lighting, fullbright pixels, lightmap style animation, BSP PVS/frustum
+  traversal, perspective-correct Z-buffered spans, Gouraud-shaded MDL alias models,
+  SPR sprites, dual-layer scrolling sky, turbulent water warp, dynamic lights,
+  underwater warp, palette flashes, console, HUD, status bar, and menus).
+- Runs identically and deterministically in headless `dev/` verification tests (no
+  GPU driver variance) AND on every GamePKG Vulkan desktop host via
+  `gamepkg::image_create` + `gamepkg::present`, supporting `--render-scale 1..4`
+  (`320x200` through `1280x800`), `--aspect-ratio 4:3|16:9`, and
+  `--antialiasing off|fxaa|smaa`.
+- Uses GamePKG's compile-time SIMD helpers (`simd_u32x8_*`, `simd_f32x8_*`) for
+  palette RGBA8 expansion, span/lightmap interpolation, and audio mixing.
+- Scene traversal, BSP/MDL/SPR data structures, and surface lightmap caching are
+  decoupled from the rasterizer so a future Phase 7 `native_runtime.graphics` Slang
+  Vulkan pipeline backend can plug in without rewriting engine subsystems.
+
+## Module Layout (`quake/source/src/`)
+
+- `lib.rs` — module tree & `pub fn game_main()`.
+- `runtime.rs` — GamePKG service loop: ROM grants, save grant, launch options,
+  resizable window aspect fit, `Alt+Enter`/`Alt+F4`/backtick stats overlay,
+  keyboard/mouse/gamepad pump, 72 Hz max host tick pacing (`monotonic` / `wait_until`),
+  audio submission, and UDP service bridge.
+- `overlay.rs` — backtick (`` ` ``) live stats overlay (3x5 bitmap font into RGBA8).
+- `qmath.rs` — Quake 3D vector/angle/matrix/plane math (`vec3`, `angle_vectors`,
+  `box_on_plane_side`, fixed-point helpers).
+- `pak.rs` — Quake `PACK` archive reader & virtual layered filesystem (`pak0` +
+  optional `pak1`, case-insensitive path lookup, zero extraction).
+- `wad.rs` — Quake `WAD2` (`gfx.wad`) & `LMP` pic/palette/colormap/conchars loader.
+- `cvar.rs` — Quake `cvar` registry & `cmd` console command tokenizer/buffer/aliases/
+  bindings (explicit `enum` + `match` command dispatch, zero function pointers).
+- `console.rs` — Quake drop-down console ring buffer, history, input line, and 2D draw.
+- `video.rs` — 1x–4x framebuffer, `palette.lmp` / `colormap.lmp`, gamma/shift blends,
+  SIMD 8-pixel-wide RGBA8 LUT conversion, 2D pic/char/HUD/status bar/menu drawing.
+- `bsp.rs` — Quake BSP v29 loader (entities, planes, miptex, vertices, vis/PVS RLE
+  decompression, nodes, texinfo, faces, lightmaps, clipnodes, leaves, marksurfaces,
+  edges, surfedges, brush submodels).
+- `mdl.rs` — Quake Alias model (`IDPO` v6) loader (skins, skin groups, texture
+  coords, triangles, pose frames, frame groups, vertex normals table).
+- `spr.rs` — Quake Sprite (`IDSP` v1) loader (single frames and frame groups).
+- `render.rs` — Software 3D renderer: frustum + PVS culling, lightmap style cache,
+  dynamic lights, perspective-correct BSP polygon/span rasterizer with Z-buffer,
+  sky scrolling, water warp, MDL Gouraud triangle rasterizer, SPR billboard
+  rasterizer, viewmodel rendering, and particles.
+- `progs.rs` — QuakeC (`progs.dat` v6) loader, string table, global/entity field
+  storage, safe bounds-checked bytecode VM (all 66 opcodes, integer function IDs,
+  zero function pointers) + QuakeC builtin dispatch (`enum` + `match`).
+- `physics.rs` — Quake BSP hull collision (`SV_HullPointContents`,
+  `SV_RecursiveHullCheck`, `SV_Move`), entity movement (`sv_phys`: walk, step,
+  toss, bounce, fly, push, noclip), triggers, and area grid links.
+- `protocol.rs` — Quake net/demo message serializer & parser (`svc_*` / `clc_*`
+  protocol v15), `.dem` demo reader/player (`demo1.dem`–`demo3.dem`).
+- `world.rs` — Integrated server (`sv`) + client (`cl`) state, entity baselines,
+  player input (`usercmd_t`), HUD/status bar/menu state, and scoped save/load
+  serialization (`s0.sav`–`s11.sav` via GamePKG private save grant).
+- `input.rs` — USB HID scancodes -> Quake key codes (`K_*`), key rebinding table,
+  mouse-look (yaw/pitch + sensitivity + `m_pitch`), gamepad analog/button mapping.
+- `sound.rs` — WAV loader from PAK, spatialized channel mixer (ambient + dynamic
+  channels, looping cues, stereo attenuation), 48 kHz stereo PCM16 resampler using
+  GamePKG `simd_f32x8_*` / `simd_u32x8_*` helpers.
+- `qnet.rs` — Quake UDP protocol (control/connectionless `CCREQ_*`/`CCREP_*` and
+  reliable/unreliable datagram framing) wired to GamePKG `gamepkg::network` UDP
+  operations 10–13, with clean offline fallback when networking is disabled.
+- `quake.rs` — Top-level `QuakeEngine` orchestrating boot, console, menu, demo
+  attract loop, single-player simulation, saves, audio, and multiplayer ticks.
+
+## Milestones & Verification Checklist
+
+- [x] **Milestone 0 — Scaffold & Packaging Gate**
+  - Top-level docs (`README.md`, `QUAKE.md`, `PLAN.md`, `AGENTS.md`, `WORKSPACE.md`,
+    `LICENSE`, `NOTICE`, `creator-identity.json`, `.gitignore`).
+  - `quake/` package (`manifest.toml`, `thumbnail.png`, `LICENSE`, `NOTICE`,
+    `CREDITS.md`, `shaders/main.slang`, `source/Cargo.toml`, `source/Cargo.lock`,
+    `source/src/lib.rs`, `runtime.rs`, `overlay.rs`).
+  - `dev/` headless harness + GamePKG shim (`dev/src/gamepkg.rs`).
+  - Verified: `cargo test --release` (2 passed), `gamepkg pack`, `gamepkg verify`,
+    `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized` all pass.
+- [ ] **Milestone 1 — PAK / WAD2 / LMP + Console / Cvar / HUD Boot**
+  - `pak.rs`, `wad.rs`, `cvar.rs`, `console.rs`, `video.rs`, `qmath.rs`.
+  - Synthetic PAK + WAD2 + palette/colormap/conchars/LMP fixtures in `dev/`.
+  - Boots into authentic Quake console / title / HUD screen at 1x–4x scale with
+    SIMD RGBA8 conversion.
+- [ ] **Milestone 2 — BSP v29 + MDL + SPR + Software 3D Renderer**
+  - `bsp.rs`, `mdl.rs`, `spr.rs`, `render.rs`.
+  - PVS RLE decompression, BSP frustum culling, lightmaps, sky/water warp,
+    perspective-correct Z-buffered rasterization, MDL Gouraud meshes, SPR sprites.
+  - Synthetic BSP v29 + MDL + SPR rendering tests in `dev/` (1x–4x scale, depth
+    occlusion, PVS visibility, lightmap modulation, sky/water animation).
+- [ ] **Milestone 3 — QuakeC (`progs.dat`) VM + Builtins + Server/Client + Demo Playback**
+  - `progs.rs`, `physics.rs`, `protocol.rs`, `world.rs`, `quake.rs`.
+  - Full QuakeC v6 bytecode interpreter, builtin table, hull collision/physics,
+    protocol v15 parser, and `.dem` demo playback (`demo1.dem`–`demo3.dem`).
+  - Synthetic `progs.dat` bytecode & builtin execution tests, hull trace tests,
+    and synthetic `.dem` playback determinism tests in `dev/`.
+- [ ] **Milestone 4 — Full Input (Mouse-Look, Keyboard, Gamepad) + Menus + Gameplay + Scoped Saves**
+  - `input.rs`, Quake menu system, key rebinding, mouse-look, gamepad merging,
+    atomic scoped save/load slots via GamePKG save grant (`file_open`/`file_write`/
+    `file_replace`).
+- [ ] **Milestone 5 — 48 kHz SIMD Audio Mixer**
+  - `sound.rs`: WAV parser, spatial stereo attenuation, looping sounds, 48 kHz
+    stereo PCM16 resampling and SIMD (`simd_f32x8_*`) mixing/clamping, bit-exact
+    SIMD vs scalar equivalence tests.
+- [ ] **Milestone 6 — UDP Networking + Launch Options + Full End-to-End Verification**
+  - `qnet.rs`: Quake UDP control + datagram protocol over `gamepkg::network`
+    (ops 10–13) with clean offline mode when `network` is denied/unavailable.
+  - Full `dev/` test suite (`cargo test --release`), synthetic PAK boot/demo/save/
+    audio/network tests, and clean `gamepkg pack` / `gamepkg verify` /
+    `gamepkg install` / `gamepkg build com.gamepkg.quake --optimized`.
+- [ ] **Future (Phase 7, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
+  - Hardware Vulkan pipelines compiled from signed Slang shaders with depth + MSAA
+    once qualified on a physical Vulkan desktop.
