@@ -138,11 +138,12 @@ Rationale:
   - `dev/` headless harness + GamePKG shim (`dev/src/gamepkg.rs`).
   - Verified: `cargo test --release` (2 passed), `gamepkg pack`, `gamepkg verify`,
     `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized` all pass.
-- [ ] **Milestone 1 — PAK / WAD2 / LMP + Console / Cvar / HUD Boot**
+- [x] **Milestone 1 — PAK / WAD2 / LMP + Console / Cvar / HUD Boot**
   - `pak.rs`, `wad.rs`, `cvar.rs`, `console.rs`, `video.rs`, `qmath.rs`.
   - Synthetic PAK + WAD2 + palette/colormap/conchars/LMP fixtures in `dev/`.
   - Boots into authentic Quake console / title / HUD screen at 1x–4x scale with
     SIMD RGBA8 conversion.
+  - Verified: 6 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
 - [ ] **Milestone 2 — BSP v29 + MDL + SPR + Software 3D Renderer**
   - `bsp.rs`, `mdl.rs`, `spr.rs`, `render.rs`.
   - PVS RLE decompression, BSP frustum culling, lightmaps, sky/water warp,

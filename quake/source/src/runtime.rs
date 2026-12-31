@@ -1,4 +1,11 @@
-// GamePKG 0.5.x `game_main` native-services runtime scaffold for Quake.
+// GamePKG 0.5.x `game_main` native-services runtime for Quake.
+
+use crate::console::Console;
+use crate::cvar::{classify_command, tokenize_line, CmdAction, CmdBuffer, CvarRegistry};
+use crate::pak::PakFilesystem;
+use crate::qmath::format_i32;
+use crate::video::Video;
+use crate::wad::GfxCache;
 
 pub const GRANT_KIND_SAVE: u32 = 2;
 pub const GRANT_KIND_ROM: u32 = 3;
@@ -91,6 +98,182 @@ pub fn fit_aspect_rect(win_w: u32, win_h: u32, widescreen: bool) -> [f32; 4] {
     }
 }
 
+pub struct BootState {
+    pub pak: PakFilesystem,
+    pub gfx: GfxCache,
+    pub cvars: CvarRegistry,
+    pub cmds: CmdBuffer,
+    pub console: Console,
+    pub video: Video,
+    pub time: f32,
+    pub quit_requested: bool,
+}
+
+impl BootState {
+    pub fn init(raw_paks: Vec<Vec<u8>>, scale: usize) -> BootState {
+        let mut pak = PakFilesystem::new();
+        let mut console = Console::new();
+        let mut mounted_count: i32 = 0;
+        let mut idx: usize = 0;
+        while idx < raw_paks.len() {
+            let data = raw_paks[idx].clone();
+            if let Ok(entries) = pak.mount_pak(data) {
+                mounted_count = mounted_count + 1;
+                let mut msg = String::from("Mounted PAK");
+                msg.push_str(&format_i32(idx as i32));
+                msg.push_str(" (");
+                msg.push_str(&format_i32(entries as i32));
+                msg.push_str(" files)");
+                console.println(&msg, 0.0);
+            }
+            idx = idx + 1;
+        }
+        let mut cvars = CvarRegistry::new();
+        if pak.is_registered() {
+            cvars.set("registered", "1");
+            console.println("Playing registered version.", 0.0);
+        } else {
+            cvars.set("registered", "0");
+            console.println("Playing shareware version.", 0.0);
+        }
+        let mut gfx = GfxCache::new();
+        gfx.load_from_pak(&pak);
+        let mut video = Video::new(scale);
+        video.load_tables_from_pak(&pak);
+        let mut cmds = CmdBuffer::new();
+        if pak.has_file("quake.rc") {
+            cmds.add_text("exec quake.rc");
+        }
+        console.println("Quake 1.09 (GamePKG pure Rust)", 0.0);
+        let _ = mounted_count;
+        BootState {
+            pak: pak,
+            gfx: gfx,
+            cvars: cvars,
+            cmds: cmds,
+            console: console,
+            video: video,
+            time: 0.0,
+            quit_requested: false,
+        }
+    }
+
+    pub fn exec_pending_commands(&mut self) {
+        let mut steps: usize = 0;
+        while steps < 64 {
+            let line = match self.cmds.pop_line() {
+                Some(l) => l,
+                None => break,
+            };
+            steps = steps + 1;
+            self.exec_line(&line);
+            if self.cmds.wait_flag {
+                break;
+            }
+        }
+        self.cmds.wait_flag = false;
+    }
+
+    pub fn exec_line(&mut self, line: &str) {
+        let toks = tokenize_line(line);
+        if toks.is_empty() {
+            return;
+        }
+        let name = toks[0].as_str();
+        if let Some(alias_val) = self.cmds.find_alias(name) {
+            self.cmds.insert_text(&alias_val);
+            return;
+        }
+        match classify_command(name) {
+            CmdAction::ECHO => {
+                let mut msg = String::new();
+                let mut i: usize = 1;
+                while i < toks.len() {
+                    if i > 1 {
+                        msg.push(' ');
+                    }
+                    msg.push_str(&toks[i]);
+                    i = i + 1;
+                }
+                self.console.println(&msg, self.time);
+            }
+            CmdAction::EXEC => {
+                if toks.len() >= 2 {
+                    if let Some(bytes) = self.pak.find_file(&toks[1]) {
+                        if let Ok(text) = std::str::from_utf8(bytes) {
+                            self.cmds.insert_text(text);
+                        }
+                    }
+                }
+            }
+            CmdAction::ALIAS => {
+                if toks.len() >= 3 {
+                    let mut val = String::new();
+                    let mut i: usize = 2;
+                    while i < toks.len() {
+                        if i > 2 {
+                            val.push(' ');
+                        }
+                        val.push_str(&toks[i]);
+                        i = i + 1;
+                    }
+                    self.cmds.set_alias(&toks[1], &val);
+                }
+            }
+            CmdAction::WAIT => {
+                self.cmds.wait_flag = true;
+            }
+            CmdAction::CLEAR => {
+                self.console.clear();
+            }
+            CmdAction::TOGGLECONSOLE => {
+                self.console.toggle();
+            }
+            CmdAction::QUIT => {
+                self.quit_requested = true;
+            }
+            CmdAction::VERSION => {
+                self.console.println("Version 1.09 (GamePKG Rust)", self.time);
+            }
+            CmdAction::CVARLIST => {
+                let mut i: usize = 0;
+                while i < self.cvars.vars.len() {
+                    let mut row = String::new();
+                    row.push_str(&self.cvars.vars[i].name);
+                    row.push_str(" = ");
+                    row.push_str(&self.cvars.vars[i].string);
+                    self.console.println(&row, self.time);
+                    i = i + 1;
+                }
+            }
+            _ => {
+                if self.cvars.find_index(name).is_some() {
+                    if toks.len() >= 2 {
+                        self.cvars.set(name, &toks[1]);
+                    } else {
+                        let mut msg = String::from("\"");
+                        msg.push_str(name);
+                        msg.push_str("\" is \"");
+                        msg.push_str(self.cvars.get_string(name));
+                        msg.push_str("\"");
+                        self.console.println(&msg, self.time);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn step_frame(&mut self, dt: f32) {
+        self.time = self.time + dt;
+        self.exec_pending_commands();
+        self.video.gamma = self.cvars.get_value("gamma");
+        let conspeed = self.cvars.get_value("scr_conspeed");
+        self.console.update(dt, conspeed);
+        self.video.clear(0);
+        self.video.draw_console(&self.console, &self.gfx, self.time);
+    }
+}
+
 pub fn game_main() {
     let paks = read_all_rom_grants();
     if paks.is_empty() {
@@ -126,8 +309,9 @@ pub fn game_main() {
         }
     }
 
-    let iw = 320u32 * render_scale;
-    let ih = 200u32 * render_scale;
+    let mut boot = BootState::init(paks, render_scale as usize);
+    let iw = boot.video.width as u32;
+    let ih = boot.video.height as u32;
     let mut rgba: Vec<u8> = Vec::new();
     rgba.resize((iw as usize) * (ih as usize) * 4, 0u8);
     let mut overlay_rgba: Vec<u8> = Vec::new();
@@ -161,7 +345,7 @@ pub fn game_main() {
             Ok(w) => w,
             Err(_) => break,
         };
-        if ws.closed {
+        if ws.closed || boot.quit_requested {
             break;
         }
 
@@ -200,6 +384,7 @@ pub fn game_main() {
         }
 
         if now_ns >= next_tick_ns {
+            boot.step_frame(1.0 / (HOST_HZ as f32));
             tick = tick.wrapping_add(1);
             let step = (NS_PER_SEC + tick_rem) / HOST_HZ;
             tick_rem = (NS_PER_SEC + tick_rem) % HOST_HZ;
@@ -207,14 +392,7 @@ pub fn game_main() {
         }
 
         if ws.width > 0 && ws.height > 0 {
-            let mut idx: usize = 0;
-            while idx + 3 < rgba.len() {
-                rgba[idx] = 32;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 18;
-                rgba[idx + 3] = 255;
-                idx = idx + 4;
-            }
+            boot.video.to_rgba_slice(&mut rgba);
             if let Ok(frame_img) = crate::gamepkg::image_create(iw, ih, &rgba) {
                 let dst = fit_aspect_rect(ws.width, ws.height, widescreen);
                 let mut draws: Vec<crate::gamepkg::ImageDraw> = Vec::new();
