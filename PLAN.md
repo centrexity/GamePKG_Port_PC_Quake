@@ -248,15 +248,21 @@ Rationale:
     - **Non-clipping viewmodel depth range (`render_mdl_entity_with_depth`):** Applied `depth_offset = 1.0` to Z-buffer tests/writes only (keeping exact `1.0 / inv_z` perspective UV division and viewmodel self-Z-buffering) plus WinQuake `viewsize 100` vertical offset (`+2.0`) so viewmodels never clip into flush walls.
     - **Exact 1.0× `.dem` demo playback pacing (`world.rs`):** Fixed `SVC_SIGNONNUM` (`>= 3` transitions to `SIGNONS = 4`, matching `CL_SignonReply`) and initial `SVC_TIME` snapping (`prev == 0.0 || signon < 4`), eliminating 16× demo fast-forwarding and verified across 2,500-frame (~42 s each) soaks of `demo1` (`e1m3`), `demo2` (`e1m4`), and `demo3` (`e1m6`).
     - **Item pickup bonus flash (`cvar.rs`, `quake.rs`):** Wired QuakeC `stuffcmd("bf\n")` -> `CmdAction::BF` -> golden `bonus_flash`.
+  - **Production-readiness & zero-allocation hardening (`runtime.rs`, `quake.rs`, `video.rs`, `bsp.rs`, `world.rs`, `savegame.rs`):**
+    - **Tick-gated RGBA8 uploads (`runtime.rs`):** Only convert and upload the 4 MB RGBA8 framebuffer on actual rendered ticks (`need_upload`), reusing the cached `ImageDraw` vector and re-presenting the existing GPU image handle directly on window resize or stats-overlay toggles without re-uploading on high-rate mouse-move wakeups.
+    - **Out-of-the-box WASD + mouse-wheel + menu pause (`quake.rs`):** Re-apply modern WASD and mouse-wheel weapon-cycle bindings after `exec quake.rc` runs 1996 `default.cfg`'s `unbindall` (preserving Arrow keys, `F6`/`F9`, and live rebinding), pause offline single-player cleanly while preserving exact `viewangles` when the menu or console is open, eliminate the 18–52 MB startup PAK clone, and honor `nosound`.
+    - **Zero-allocation steady-state buffers & chunked saves (`video.rs`, `bsp.rs`, `world.rs`, `savegame.rs`):** Precompute cached `base_lut_rgba` on `Video`, reuse `pvs_scratch` via `BspModel::leaf_pvs_into` and `demo_pkt_scratch` across frames, set `EV_V_ANGLE` before `PlayerPreThink`, and chunk `atomic_write_save_file` into 64 KiB writes.
   - **Measured 4x (`1280x800`) performance on real Shareware `PAK0.PAK` (`dev/target/release/quake-dev`):**
-    - `demo1` (60f / 300f `e1m3` at 1.0× pacing): `21,688 us` -> **`4,964 us`** (60f mean, **4.37x faster**; 300f mean **`4,561 us` / 219 FPS**, p95 `6,452 us`, max `8,881 us`)
-    - `demo2` (180f `e1m4` at 1.0× pacing): mean **`5,674 us` (176 FPS)**, p95 `6,614 us`
-    - `demo3` (180f `e1m6` at 1.0× pacing): mean **`6,562 us` (152 FPS)**, p95 `7,115 us`
-    - `map start` (60f): `23,203 us` -> **`9,086 us` (110 FPS, 2.55x faster)**, p95 `9,764 us`
-    - `map e1m1` (60f): `22,579 us` -> **`6,887 us` (145 FPS, 3.28x faster)**, p95 `8,617 us`
-    - Synthetic `milestone7_exact_opt` 4x benchmark: `7,972 us` -> **`2,648 us` (377 FPS, 3.01x faster)** (`1x`: `163 us`, `2x`: `572 us`, 48 kHz SIMD audio: `8 us`).
-  - **Verified:** 35/35 `dev/` unit, exactness, gameplay, accuracy & benchmark tests pass
-    (`cargo test --release`), 0 global `fn`-name collisions across 23 files, and
+    - `demo1` (60f / 300f `e1m3` at 1.0× pacing): `21,688 us` -> **`4.56–5.45 ms`** (300f mean, **~4x faster**, **183–219 FPS**)
+    - `demo2` (180f `e1m4` at 1.0× pacing): mean **`5.67 ms` (176 FPS)**, p95 `6.61 ms`
+    - `demo3` (180f `e1m6` at 1.0× pacing): mean **`6.56 ms` (152 FPS)**, p95 `7.12 ms`
+    - `map start` (60f): `23,203 us` -> **`9.09–9.41 ms` (106–110 FPS, ~2.5x faster)**
+    - `map e1m1` (60f): `22,579 us` -> **`6.89–6.93 ms` (144–145 FPS, ~3.3x faster)**
+    - Synthetic `milestone7_exact_opt` 4x benchmark: `7,972 us` -> **`2.65–3.14 ms` (318–377 FPS)** (`1x`: `~0.19 ms`, `2x`: `~0.67 ms`, 48 kHz SIMD audio: `8–10 us`).
+  - **Verified:** 36/36 `dev/` unit, exactness, gameplay, accuracy & benchmark tests pass
+    (`cargo test --release`), live Shareware `--smoke-gameplay` flow (`quake.rc` -> menu ->
+    New Game -> WASD + mouse-look + shotgun fire + 48 kHz audio -> menu pause -> `e1m1` ->
+    save/load `s0`) passes end-to-end, 0 global `fn`-name collisions across 23 files, and
     `gamepkg pack` / `gamepkg verify` / `gamepkg install` / `gamepkg build com.gamepkg.quake --optimized`
     all pass cleanly.
   - Pending manual qualification outside CI: interactive playthrough on a physical

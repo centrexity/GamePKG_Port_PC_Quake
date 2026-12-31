@@ -323,11 +323,15 @@ pub fn game_main() {
     let mut left_shift = false;
     let mut right_shift = false;
     let mut stats_visible = false;
+    let mut stats_dirty = false;
     let mut cursor_captured = false;
     let mut frame: u64 = 0;
     let mut tick: u64 = 0;
     let mut prev_frame_img: Option<u64> = None;
     let mut prev_overlay_img: Option<u64> = None;
+    let mut last_win_w: u32 = 0;
+    let mut last_win_h: u32 = 0;
+    let mut draws: Vec<crate::gamepkg::ImageDraw> = Vec::with_capacity(2);
 
     let (mut now_ns, _) = match crate::gamepkg::monotonic() {
         Ok(t) => t,
@@ -381,6 +385,7 @@ pub fn game_main() {
                                 engine.console.toggle();
                             } else {
                                 stats_visible = !stats_visible;
+                                stats_dirty = true;
                             }
                             consumed = true;
                         } else if code == HID_F4 && alt {
@@ -416,19 +421,33 @@ pub fn game_main() {
         if now_ns > next_tick_ns.saturating_add(NS_PER_SEC / 4) {
             next_tick_ns = now_ns;
         }
+        let mut ticked = false;
         if now_ns >= next_tick_ns {
             engine.step_engine_frame(1.0 / (HOST_HZ as f32));
             tick = tick.wrapping_add(1);
             let step = (NS_PER_SEC + tick_rem) / HOST_HZ;
             tick_rem = (NS_PER_SEC + tick_rem) % HOST_HZ;
             next_tick_ns = next_tick_ns.wrapping_add(step);
+            ticked = true;
         }
 
-        if ws.width > 0 && ws.height > 0 {
-            engine.video.to_rgba_slice(&mut rgba);
-            if let Ok(frame_img) = crate::gamepkg::image_create(iw, ih, &rgba) {
+        let win_changed = ws.width != last_win_w || ws.height != last_win_h;
+        let need_upload = ticked || prev_frame_img.is_none();
+        let need_present = need_upload || win_changed || stats_dirty;
+
+        if ws.width > 0 && ws.height > 0 && need_present {
+            let active_img = if need_upload {
+                engine.video.to_rgba_slice(&mut rgba);
+                match crate::gamepkg::image_create(iw, ih, &rgba) {
+                    Ok(h) => Some(h),
+                    Err(_) => None,
+                }
+            } else {
+                prev_frame_img
+            };
+            if let Some(frame_img) = active_img {
                 let dst = fit_aspect_rect(ws.width, ws.height, widescreen);
-                let mut draws: Vec<crate::gamepkg::ImageDraw> = Vec::new();
+                draws.clear();
                 draws.push(crate::gamepkg::ImageDraw {
                     image: frame_img,
                     rect: dst,
@@ -476,19 +495,28 @@ pub fn game_main() {
                     }
                 }
                 let _ = crate::gamepkg::present(0x000000ff, &draws);
-                if let Some(old) = prev_frame_img {
-                    let _ = crate::gamepkg::image_release(old);
+                if need_upload {
+                    if let Some(old) = prev_frame_img {
+                        if old != frame_img {
+                            let _ = crate::gamepkg::image_release(old);
+                        }
+                    }
+                    prev_frame_img = Some(frame_img);
                 }
                 if let Some(old) = prev_overlay_img {
                     let _ = crate::gamepkg::image_release(old);
                 }
-                prev_frame_img = Some(frame_img);
                 prev_overlay_img = new_overlay_img;
-                frame = frame.wrapping_add(1);
-                if let Ok((after_ns, _)) = crate::gamepkg::monotonic() {
-                    last_work_us = after_ns.saturating_sub(loop_start_ns) / 1000;
-                    last_present_dt_us = after_ns.saturating_sub(last_present_ns) / 1000;
-                    last_present_ns = after_ns;
+                last_win_w = ws.width;
+                last_win_h = ws.height;
+                stats_dirty = false;
+                if need_upload {
+                    frame = frame.wrapping_add(1);
+                    if let Ok((after_ns, _)) = crate::gamepkg::monotonic() {
+                        last_work_us = after_ns.saturating_sub(loop_start_ns) / 1000;
+                        last_present_dt_us = after_ns.saturating_sub(last_present_ns) / 1000;
+                        last_present_ns = after_ns;
+                    }
                 }
             }
         }

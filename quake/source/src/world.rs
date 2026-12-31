@@ -201,6 +201,8 @@ pub struct QuakeWorld {
     pub synced_fx_sounds: usize,
     pub widescreen_aspect: bool,
     pub synced_cvar_gen: u64,
+    pub pvs_scratch: Vec<u8>,
+    pub demo_pkt_scratch: Option<Vec<u8>>,
 }
 
 impl QuakeWorld {
@@ -267,6 +269,8 @@ impl QuakeWorld {
             synced_fx_sounds: 0,
             widescreen_aspect: false,
             synced_cvar_gen: 0,
+            pvs_scratch: Vec::new(),
+            demo_pkt_scratch: Some(Vec::new()),
         }
     }
 
@@ -646,7 +650,8 @@ impl QuakeWorld {
             self.synced_cvar_gen = cvars.generation;
         }
 
-        // Apply player button & impulse inputs to edict #1.
+        // Apply player aim, button, and impulse inputs to edict #1 before PlayerPreThink.
+        self.vm.edicts[1].set_vec3(EV_V_ANGLE, cmd.viewangles);
         self.vm.edicts[1].set_f32(EV_BUTTON0, if (cmd.buttons & 1) != 0 { 1.0 } else { 0.0 });
         self.vm.edicts[1].set_f32(EV_BUTTON2, if (cmd.buttons & 2) != 0 { 1.0 } else { 0.0 });
         if cmd.impulse != 0 {
@@ -887,10 +892,14 @@ impl QuakeWorld {
         }
         self.cl_time = self.cl_time + dt;
         // Pump demo packets until client time catches up to server message time.
+        let mut pkt_bytes = match self.demo_pkt_scratch.take() {
+            Some(v) => v,
+            None => Vec::new(),
+        };
         let mut guard: usize = 0;
         while self.demo.active && (self.cl_time >= self.cl_mtime[0] || self.signon < 4) && guard < 16 {
             let mut pkt_ang = [0.0f32; 3];
-            let mut pkt_bytes: Vec<u8> = Vec::new();
+            pkt_bytes.clear();
             let has_pkt = match self.demo.next_packet() {
                 Some((ang, slice)) => {
                     pkt_ang = ang;
@@ -906,6 +915,7 @@ impl QuakeWorld {
             self.parse_server_message(&pkt_bytes, pak, con);
             guard = guard + 1;
         }
+        self.demo_pkt_scratch = Some(pkt_bytes);
         self.relink_entities();
         self.update_client_effects(dt);
         self.demo.active
@@ -1518,13 +1528,13 @@ impl QuakeWorld {
             }
 
             let view_leaf = bsp.point_in_leaf(cam_org);
-            let pvs = bsp.leaf_pvs(view_leaf);
+            bsp.leaf_pvs_into(view_leaf, &mut self.pvs_scratch);
 
             render_bsp_world_with_pvs(
                 video,
                 &cam,
                 bsp,
-                &pvs,
+                &self.pvs_scratch,
                 &self.lightstyles,
                 &self.frame_dlights,
                 &mut self.drawn_faces_scratch,
@@ -1545,7 +1555,7 @@ impl QuakeWorld {
                                 48.0
                             };
                             if sphere_in_frustum(&cam, st.origin, rad)
-                                && entity_in_pvs(bsp, &pvs, st.origin, 24.0)
+                                && entity_in_pvs(bsp, &self.pvs_scratch, st.origin, 24.0)
                             {
                                 let amb = sample_light_point(
                                     bsp,
@@ -1569,7 +1579,7 @@ impl QuakeWorld {
                         }
                         CachedModel::SPR(spr) => {
                             if sphere_in_frustum(&cam, st.origin, 48.0)
-                                && entity_in_pvs(bsp, &pvs, st.origin, 16.0)
+                                && entity_in_pvs(bsp, &self.pvs_scratch, st.origin, 16.0)
                             {
                                 render_spr_entity(video, &cam, spr, st.origin, st.frame as usize, &mut stats);
                             }
@@ -1607,7 +1617,7 @@ impl QuakeWorld {
                                     48.0
                                 };
                                 if sphere_in_frustum(&cam, ce.origin, rad)
-                                    && entity_in_pvs(bsp, &pvs, ce.origin, 24.0)
+                                    && entity_in_pvs(bsp, &self.pvs_scratch, ce.origin, 24.0)
                                 {
                                     let amb = sample_light_point(
                                         bsp,
@@ -1631,7 +1641,7 @@ impl QuakeWorld {
                             }
                             CachedModel::SPR(spr) => {
                                 if sphere_in_frustum(&cam, ce.origin, 48.0)
-                                    && entity_in_pvs(bsp, &pvs, ce.origin, 16.0)
+                                    && entity_in_pvs(bsp, &self.pvs_scratch, ce.origin, 16.0)
                                 {
                                     render_spr_entity(video, &cam, spr, ce.origin, ce.frame as usize, &mut stats);
                                 }

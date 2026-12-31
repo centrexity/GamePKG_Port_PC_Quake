@@ -681,19 +681,25 @@ impl BspModel {
 
     // Decompress Quake RLE PVS bitset for `leaf_idx` (Mod_DecompressVis).
     pub fn leaf_pvs(&self, leaf_idx: usize) -> Vec<u8> {
-        let row = (self.leafs.len() + 7) >> 3;
         let mut out: Vec<u8> = Vec::new();
+        self.leaf_pvs_into(leaf_idx, &mut out);
+        out
+    }
+
+    pub fn leaf_pvs_into(&self, leaf_idx: usize, out: &mut Vec<u8>) {
+        out.clear();
+        let row = (self.leafs.len() + 7) >> 3;
         if row == 0 {
-            return out;
+            return;
         }
         if leaf_idx == 0 || leaf_idx >= self.leafs.len() {
             out.resize(row, 0xffu8);
-            return out;
+            return;
         }
         let visofs = self.leafs[leaf_idx].visofs;
         if visofs < 0 || (visofs as usize) >= self.visibility.len() {
             out.resize(row, 0xffu8);
-            return out;
+            return;
         }
         let mut src = visofs as usize;
         while out.len() < row {
@@ -720,7 +726,6 @@ impl BspModel {
         while out.len() < row {
             out.push(0u8);
         }
-        out
     }
 
     pub fn pvs_leaf_visible(pvs: &[u8], leaf_idx: usize) -> bool {

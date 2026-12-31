@@ -49,12 +49,12 @@ pub struct QuakeEngine {
 }
 
 impl QuakeEngine {
-    pub fn init(raw_paks: Vec<Vec<u8>>, scale: usize) -> QuakeEngine {
+    pub fn init(mut raw_paks: Vec<Vec<u8>>, scale: usize) -> QuakeEngine {
         let mut pak = PakFilesystem::new();
         let mut console = Console::new();
+        raw_paks.reverse();
         let mut idx: usize = 0;
-        while idx < raw_paks.len() {
-            let data = raw_paks[idx].clone();
+        while let Some(data) = raw_paks.pop() {
             if let Ok(entries) = pak.mount_pak(data) {
                 let mut msg = String::from("Mounted PAK");
                 msg.push_str(&format_i32(idx as i32));
@@ -83,7 +83,9 @@ impl QuakeEngine {
 
         let mut cmds = CmdBuffer::new();
         if pak.has_file("quake.rc") {
-            cmds.add_text("exec quake.rc");
+            cmds.add_text(
+                "exec quake.rc\nbind w +forward\nbind s +back\nbind a +moveleft\nbind d +moveright\nbind mwheelup \"impulse 10\"\nbind mwheeldown \"impulse 12\"\n",
+            );
         } else if pak.has_file("demo1.dem") {
             cmds.add_text("playdemo demo1");
         }
@@ -696,14 +698,19 @@ impl QuakeEngine {
                 let _ = self.world.start_demo(&next_demo, &self.pak, &mut self.console);
             }
         } else if self.world.server_active {
-            let mut ang = self.world.viewangles;
-            let cmd = if !self.menu.is_open() && !self.console.active {
-                self.input.build_usercmd(dt, &mut ang, &self.cvars)
-            } else {
-                crate::physics::UserCmd::zero()
-            };
-            self.world
-                .step_server_frame(dt, &cmd, &self.pak, &self.cvars, &mut self.console);
+            let ui_open = self.menu.is_open() || self.console.active;
+            if !ui_open {
+                let mut ang = self.world.viewangles;
+                let cmd = self.input.build_usercmd(dt, &mut ang, &self.cvars);
+                self.world
+                    .step_server_frame(dt, &cmd, &self.pak, &self.cvars, &mut self.console);
+            } else if self.qnet.socket.is_some() {
+                // Keep multiplayer listen server ticking while preserving current viewangles.
+                let mut cmd = crate::physics::UserCmd::zero();
+                cmd.viewangles = self.world.viewangles;
+                self.world
+                    .step_server_frame(dt, &cmd, &self.pak, &self.cvars, &mut self.console);
+            }
         }
 
         // Drain triggered sounds into the 48 kHz SIMD audio mixer.
@@ -729,7 +736,11 @@ impl QuakeEngine {
         }
         self.world.pending_sounds.clear();
 
-        let vol = self.cvars.get_value("volume");
+        let vol = if self.cvars.get_value("nosound") != 0.0 {
+            0.0
+        } else {
+            self.cvars.get_value("volume")
+        };
         let _ = self.sound.submit_for_dt(dt, vol);
 
         // Render active scene + HUD + menu + console.

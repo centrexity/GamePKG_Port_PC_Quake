@@ -25,6 +25,7 @@ fn main() {
     let mut show_hash = false;
     let mut show_times = false;
     let mut show_profile = false;
+    let mut smoke_gameplay = false;
     let mut dump_ppm: Option<String> = None;
 
     let mut i: usize = 1;
@@ -66,6 +67,10 @@ fn main() {
                 show_profile = true;
                 i += 1;
             }
+            "--smoke-gameplay" => {
+                smoke_gameplay = true;
+                i += 1;
+            }
             "--dump-ppm" if i + 1 < args.len() => {
                 dump_ppm = Some(args[i + 1].clone());
                 i += 2;
@@ -96,6 +101,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if smoke_gameplay {
+        run_smoke_gameplay(raw_paks, scale);
+        return;
     }
 
     let mut engine = QuakeEngine::init(raw_paks, scale);
@@ -199,4 +209,115 @@ fn main() {
             mean_us, p95, max
         );
     }
+}
+
+fn run_smoke_gameplay(raw_paks: Vec<Vec<u8>>, scale: usize) {
+    use quake::gamepkg::{audio_capture_take, mock_save_reset, InputEvent};
+    use quake::input::{
+        IN_EVT_KEY_DOWN, IN_EVT_KEY_UP, IN_EVT_MOUSE_DOWN, IN_EVT_MOUSE_UP, IN_EVT_RELATIVE,
+        K_ENTER, K_ESCAPE,
+    };
+    use quake::progs::{EV_HEALTH, EV_ORIGIN};
+    use quake::protocol::{STAT_AMMO, STAT_HEALTH, STAT_SHELLS};
+
+    mock_save_reset(true);
+    let _ = audio_capture_take();
+
+    // 1. Boot with quake.rc -> demo attract loop.
+    let mut engine = QuakeEngine::init(raw_paks, scale);
+    for _ in 0..30 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert!(engine.world.demo.active, "expected demo attract loop after quake.rc boot");
+    assert_eq!(engine.world.signon, 4, "expected signon == 4 during 1x demo playback");
+    println!("[SMOKE] 1. Boot + quake.rc demo attract OK (map='{}', cl_time={:.2})", engine.world.map_name, engine.world.cl_time);
+
+    // 2. Open menu (Escape) -> Single Player (Enter) -> New Game (Enter) -> spawns `start`.
+    engine.dispatch_quake_key(K_ESCAPE, true);
+    assert!(engine.menu.is_open(), "Escape must open main menu");
+    engine.dispatch_quake_key(K_ENTER, true); // Single Player
+    engine.dispatch_quake_key(K_ENTER, true); // New Game
+    for _ in 0..20 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert!(engine.world.server_active, "New Game must spawn local server");
+    assert_eq!(engine.world.map_name, "start", "New Game must load `start`");
+    assert!(engine.wants_mouse_capture(), "Active gameplay must capture mouse");
+    println!("[SMOKE] 2. Menu -> New Game -> `start` OK (health={}, shells={})", engine.world.stats[STAT_HEALTH], engine.world.stats[STAT_SHELLS]);
+
+    // 3. Mouse-look + walk forward + fire shotgun!
+    let org0 = engine.world.vm.edicts[1].get_vec3(EV_ORIGIN);
+    let yaw0 = engine.world.viewangles[1];
+    let shells0 = engine.world.stats[STAT_SHELLS];
+
+    engine.handle_input_event(InputEvent {
+        device: 2, timestamp_ns: 1, kind: IN_EVT_RELATIVE, code: 0, x: 25.0, y: -5.0, contact: 0,
+    });
+    engine.handle_input_event(InputEvent {
+        device: 1, timestamp_ns: 2, kind: IN_EVT_KEY_DOWN, code: 0x1a, x: 0.0, y: 0.0, contact: 0, // W
+    });
+    engine.handle_input_event(InputEvent {
+        device: 2, timestamp_ns: 3, kind: IN_EVT_MOUSE_DOWN, code: 1, x: 0.0, y: 0.0, contact: 0, // LMB fire
+    });
+    for _ in 0..25 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    engine.handle_input_event(InputEvent {
+        device: 2, timestamp_ns: 4, kind: IN_EVT_MOUSE_UP, code: 1, x: 0.0, y: 0.0, contact: 0,
+    });
+    engine.handle_input_event(InputEvent {
+        device: 1, timestamp_ns: 5, kind: IN_EVT_KEY_UP, code: 0x1a, x: 0.0, y: 0.0, contact: 0,
+    });
+    for _ in 0..10 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+
+    let org1 = engine.world.vm.edicts[1].get_vec3(EV_ORIGIN);
+    let dist_moved = ((org1[0] - org0[0]).powi(2) + (org1[1] - org0[1]).powi(2)).sqrt();
+    let yaw1 = engine.world.viewangles[1];
+    let shells1 = engine.world.stats[STAT_SHELLS];
+    assert!(dist_moved > 30.0, "player should walk forward on W (moved={:.1})", dist_moved);
+    assert!((yaw1 - yaw0).abs() > 0.5, "mouse delta should rotate view yaw");
+    assert!(shells1 < shells0, "firing shotgun must consume shells ({} -> {})", shells0, shells1);
+    let (pcm, submits) = audio_capture_take();
+    let peak_pcm = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(submits > 30 && peak_pcm > 500, "shotgun fire must produce non-silent 48kHz audio (peak={})", peak_pcm);
+    println!("[SMOKE] 3. Walk + Mouse-look + Shotgun fire + 48kHz Audio OK (moved={:.1}u, yaw {:.1}->{:.1}, shells {}->{}, audio_peak={})", dist_moved, yaw0, yaw1, shells0, shells1, peak_pcm);
+
+    // 4. Open menu: verify pause + viewangles preserved!
+    let ang_before_menu = engine.world.viewangles;
+    let sv_time_before_menu = engine.world.sv_time;
+    engine.dispatch_quake_key(K_ESCAPE, true);
+    assert!(engine.menu.is_open());
+    assert!(!engine.wants_mouse_capture());
+    for _ in 0..15 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert_eq!(engine.world.sv_time, sv_time_before_menu, "menu must pause single-player");
+    assert_eq!(engine.world.viewangles, ang_before_menu, "menu must preserve viewangles");
+    engine.dispatch_quake_key(K_ESCAPE, true);
+    assert!(!engine.menu.is_open());
+    println!("[SMOKE] 4. Menu pause & viewangle preservation OK");
+
+    // 5. Load e1m1, walk, save slot s0, mutate health, reload s0, verify restoration!
+    engine.cmds.add_text("map e1m1");
+    for _ in 0..30 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert_eq!(engine.world.map_name, "e1m1");
+    engine.world.vm.edicts[1].set_f32(EV_HEALTH, 73.0);
+    engine.world.stats[STAT_HEALTH] = 73;
+    engine.cmds.add_text("save s0");
+    engine.step_engine_frame(1.0 / 60.0);
+    engine.world.vm.edicts[1].set_f32(EV_HEALTH, 19.0);
+    engine.world.stats[STAT_HEALTH] = 19;
+    engine.cmds.add_text("load s0");
+    for _ in 0..5 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert_eq!(engine.world.map_name, "e1m1");
+    assert_eq!(engine.world.stats[STAT_HEALTH], 73, "load s0 must restore health=73");
+    assert!(engine.world.stats[STAT_AMMO] > 0);
+    println!("[SMOKE] 5. e1m1 + atomic save/load s0 round-trip OK (health={}, ammo={}, faces={})", engine.world.stats[STAT_HEALTH], engine.world.stats[STAT_AMMO], engine.world.last_render_stats.bsp_faces_drawn);
+    println!("[SMOKE] ALL LIVE SHAREWARE GAMEPLAY CHECKS PASSED!");
 }

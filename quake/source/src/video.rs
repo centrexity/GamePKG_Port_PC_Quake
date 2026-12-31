@@ -39,6 +39,7 @@ pub struct Video {
     pub frame: Vec<u8>,
     pub zbuf: Vec<f32>,
     pub palette: [u8; PALETTE_BYTES],
+    pub base_lut_rgba: [u32; 256],
     pub colormap: Vec<u8>,
     pub gamma: f32,
     pub shift: PaletteShift,
@@ -87,18 +88,46 @@ impl Video {
             }
             lvl = lvl + 1;
         }
-        Video {
+        let mut vid = Video {
             width: w,
             height: h,
             scale: s,
             frame: frame,
             zbuf: zbuf,
             palette: pal,
+            base_lut_rgba: [0u32; 256],
             colormap: cmap,
             gamma: 1.0,
             shift: PaletteShift::none(),
             palette_loaded: false,
             colormap_loaded: false,
+        };
+        vid.rebuild_base_lut();
+        vid
+    }
+
+    pub fn rebuild_base_lut(&mut self) {
+        let alpha_v = [0xff00_0000u32; 8];
+        let mut p: usize = 0;
+        while p < 256 {
+            let mut r_v = [0u32; 8];
+            let mut g_v = [0u32; 8];
+            let mut b_v = [0u32; 8];
+            let mut k: usize = 0;
+            while k < 8 {
+                let base = (p + k) * 3;
+                r_v[k] = self.palette[base] as u32;
+                g_v[k] = self.palette[base + 1] as u32;
+                b_v[k] = self.palette[base + 2] as u32;
+                k = k + 1;
+            }
+            let g_sh = crate::gamepkg::simd_u32x8_shl(g_v, 8);
+            let b_sh = crate::gamepkg::simd_u32x8_shl(b_v, 16);
+            let rg = crate::gamepkg::simd_u32x8_add(r_v, g_sh);
+            let ba = crate::gamepkg::simd_u32x8_add(b_sh, alpha_v);
+            let packed = crate::gamepkg::simd_u32x8_add(rg, ba);
+            self.base_lut_rgba[p..p + 8].copy_from_slice(&packed);
+            p = p + 8;
         }
     }
 
@@ -131,6 +160,7 @@ impl Video {
                     i = i + 1;
                 }
                 self.palette_loaded = true;
+                self.rebuild_base_lut();
             }
         }
         if let Some(cm) = pak.find_file("gfx/colormap.lmp") {
@@ -432,32 +462,26 @@ impl Video {
         if out.len() < count * 4 || self.frame.len() < count {
             return;
         }
-        let mut lut_rgba = [0u32; 256];
-        let alpha_v = [0xff00_0000u32; 8];
         let inv_gamma = if self.gamma > 0.1 && self.gamma < 3.0 {
             self.gamma
         } else {
             1.0
         };
         let blend = clamp_f32(self.shift.percent, 0.0, 1.0);
-        let inv_blend = 1.0 - blend;
         let use_transform = (inv_gamma - 1.0).abs() > 0.01 || blend > 0.001;
 
-        let mut p: usize = 0;
-        while p < 256 {
-            let mut r_v = [0u32; 8];
-            let mut g_v = [0u32; 8];
-            let mut b_v = [0u32; 8];
-            if !use_transform {
-                let mut k: usize = 0;
-                while k < 8 {
-                    let base = (p + k) * 3;
-                    r_v[k] = self.palette[base] as u32;
-                    g_v[k] = self.palette[base + 1] as u32;
-                    b_v[k] = self.palette[base + 2] as u32;
-                    k = k + 1;
-                }
-            } else {
+        let mut shifted_lut = [0u32; 256];
+        let lut_ref: &[u32; 256] = if !use_transform {
+            &self.base_lut_rgba
+        } else {
+            let alpha_v = [0xff00_0000u32; 8];
+            let inv_blend = 1.0 - blend;
+            let ib = [inv_blend; 8];
+            let sr = [self.shift.r * blend; 8];
+            let sg = [self.shift.g * blend; 8];
+            let sb = [self.shift.b * blend; 8];
+            let mut p: usize = 0;
+            while p < 256 {
                 let mut rf = [0.0f32; 8];
                 let mut gf = [0.0f32; 8];
                 let mut bf = [0.0f32; 8];
@@ -469,32 +493,29 @@ impl Video {
                     bf[k] = self.palette[base + 2] as f32;
                     k = k + 1;
                 }
-                let ib = [inv_blend; 8];
-                let sr = [self.shift.r * blend; 8];
-                let sg = [self.shift.g * blend; 8];
-                let sb = [self.shift.b * blend; 8];
                 let mr = crate::gamepkg::simd_f32x8_mul_add(rf, ib, sr);
                 let mg = crate::gamepkg::simd_f32x8_mul_add(gf, ib, sg);
                 let mb = crate::gamepkg::simd_f32x8_mul_add(bf, ib, sb);
+                let mut r_v = [0u32; 8];
+                let mut g_v = [0u32; 8];
+                let mut b_v = [0u32; 8];
                 let mut j: usize = 0;
                 while j < 8 {
-                    let cr = apply_gamma_byte(mr[j], inv_gamma);
-                    let cg = apply_gamma_byte(mg[j], inv_gamma);
-                    let cb = apply_gamma_byte(mb[j], inv_gamma);
-                    r_v[j] = cr as u32;
-                    g_v[j] = cg as u32;
-                    b_v[j] = cb as u32;
+                    r_v[j] = apply_gamma_byte(mr[j], inv_gamma) as u32;
+                    g_v[j] = apply_gamma_byte(mg[j], inv_gamma) as u32;
+                    b_v[j] = apply_gamma_byte(mb[j], inv_gamma) as u32;
                     j = j + 1;
                 }
+                let g_sh = crate::gamepkg::simd_u32x8_shl(g_v, 8);
+                let b_sh = crate::gamepkg::simd_u32x8_shl(b_v, 16);
+                let rg = crate::gamepkg::simd_u32x8_add(r_v, g_sh);
+                let ba = crate::gamepkg::simd_u32x8_add(b_sh, alpha_v);
+                let packed = crate::gamepkg::simd_u32x8_add(rg, ba);
+                shifted_lut[p..p + 8].copy_from_slice(&packed);
+                p = p + 8;
             }
-            let g_sh = crate::gamepkg::simd_u32x8_shl(g_v, 8);
-            let b_sh = crate::gamepkg::simd_u32x8_shl(b_v, 16);
-            let rg = crate::gamepkg::simd_u32x8_add(r_v, g_sh);
-            let ba = crate::gamepkg::simd_u32x8_add(b_sh, alpha_v);
-            let packed = crate::gamepkg::simd_u32x8_add(rg, ba);
-            lut_rgba[p..p + 8].copy_from_slice(&packed);
-            p = p + 8;
-        }
+            &shifted_lut
+        };
 
         let frame = &self.frame[..count];
         let out_slice = &mut out[..count * 4];
@@ -502,20 +523,20 @@ impl Video {
         while i + 8 <= count {
             let s = &frame[i..i + 8];
             let d = &mut out_slice[i * 4..i * 4 + 32];
-            d[0..4].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[0] as usize]));
-            d[4..8].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[1] as usize]));
-            d[8..12].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[2] as usize]));
-            d[12..16].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[3] as usize]));
-            d[16..20].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[4] as usize]));
-            d[20..24].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[5] as usize]));
-            d[24..28].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[6] as usize]));
-            d[28..32].copy_from_slice(&u32::to_le_bytes(lut_rgba[s[7] as usize]));
+            d[0..4].copy_from_slice(&u32::to_le_bytes(lut_ref[s[0] as usize]));
+            d[4..8].copy_from_slice(&u32::to_le_bytes(lut_ref[s[1] as usize]));
+            d[8..12].copy_from_slice(&u32::to_le_bytes(lut_ref[s[2] as usize]));
+            d[12..16].copy_from_slice(&u32::to_le_bytes(lut_ref[s[3] as usize]));
+            d[16..20].copy_from_slice(&u32::to_le_bytes(lut_ref[s[4] as usize]));
+            d[20..24].copy_from_slice(&u32::to_le_bytes(lut_ref[s[5] as usize]));
+            d[24..28].copy_from_slice(&u32::to_le_bytes(lut_ref[s[6] as usize]));
+            d[28..32].copy_from_slice(&u32::to_le_bytes(lut_ref[s[7] as usize]));
             i = i + 8;
         }
         while i < count {
             let dst = i * 4;
             out_slice[dst..dst + 4]
-                .copy_from_slice(&u32::to_le_bytes(lut_rgba[frame[i] as usize]));
+                .copy_from_slice(&u32::to_le_bytes(lut_ref[frame[i] as usize]));
             i = i + 1;
         }
     }

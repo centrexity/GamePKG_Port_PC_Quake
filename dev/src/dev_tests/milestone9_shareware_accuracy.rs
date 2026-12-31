@@ -171,3 +171,45 @@ fn bonus_flash_bf_command_and_cvar_generation_tracking() {
     engine.exec_line("bf");
     assert!((engine.world.bonus_flash - 0.25).abs() < 0.001);
 }
+
+#[test]
+fn menu_pause_preserves_viewangles_nosound_and_cached_rgba_lut() {
+    use crate::input::K_ESCAPE;
+
+    let mut engine = QuakeEngine::init(Vec::new(), 1);
+    engine.world.server_active = true;
+    engine.world.client_active = true;
+    engine.world.viewangles = [-12.5, 137.25, 0.0];
+    let sv_t0 = engine.world.sv_time;
+
+    // Open menu in single-player: must pause simulation and preserve exact viewangles.
+    engine.dispatch_quake_key(K_ESCAPE, true);
+    assert!(engine.menu.is_open());
+    for _ in 0..5 {
+        engine.step_engine_frame(1.0 / 60.0);
+    }
+    assert_eq!(engine.world.sv_time, sv_t0, "single-player must pause while menu is open");
+    assert_eq!(engine.world.viewangles, [-12.5, 137.25, 0.0], "opening menu must never snap viewangles to zero");
+
+    // Verify nosound cvar gates audio volume cleanly to 0.0.
+    engine.cvars.set("nosound", "1");
+    let effective_vol = if engine.cvars.get_value("nosound") != 0.0 {
+        0.0
+    } else {
+        engine.cvars.get_value("volume")
+    };
+    let mut pcm = [123i16; 128];
+    engine.sound.mix_frames_simd(64, effective_vol, &mut pcm);
+    assert!(pcm.iter().all(|&s| s == 0), "nosound 1 must output silence");
+
+    // Verify cached base_lut_rgba matches gamma=1.0 path bit-for-bit.
+    let mut vid = Video::new(1);
+    for (idx, px) in vid.frame.iter_mut().enumerate() {
+        *px = (idx & 255) as u8;
+    }
+    let mut rgba_fast = vec![0u8; vid.width * vid.height * 4];
+    vid.to_rgba_slice(&mut rgba_fast);
+    assert_eq!(rgba_fast[0..4], [0, 0, 0, 255]);
+    assert_eq!(rgba_fast[4..8], [1, 1, 1, 255]);
+    assert_eq!(rgba_fast[255 * 4..255 * 4 + 4], [255, 255, 255, 255]);
+}

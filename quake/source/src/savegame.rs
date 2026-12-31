@@ -49,9 +49,17 @@ pub fn atomic_write_save_file(grant: u64, name: &str, bytes: &[u8]) -> bool {
         Err(_) => return false,
     };
     let _ = crate::gamepkg::file_resize(handle, 0);
-    if crate::gamepkg::file_write(handle, 0, bytes).is_err() {
-        let _ = crate::gamepkg::file_close(handle);
-        return false;
+    let mut ofs: usize = 0;
+    while ofs < bytes.len() {
+        let mut end = ofs + 65536;
+        if end > bytes.len() {
+            end = bytes.len();
+        }
+        if crate::gamepkg::file_write(handle, ofs as u64, &bytes[ofs..end]).is_err() {
+            let _ = crate::gamepkg::file_close(handle);
+            return false;
+        }
+        ofs = end;
     }
     let _ = crate::gamepkg::file_sync(handle);
     let _ = crate::gamepkg::file_close(handle);
