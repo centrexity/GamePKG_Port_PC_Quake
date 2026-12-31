@@ -9,12 +9,16 @@ pub mod cvar;
 pub mod mdl;
 pub mod overlay;
 pub mod pak;
+pub mod physics;
+pub mod progs;
+pub mod protocol;
 pub mod qmath;
 pub mod render;
 pub mod runtime;
 pub mod spr;
 pub mod video;
 pub mod wad;
+pub mod world;
 
 pub fn game_main() {
     runtime::game_main();

@@ -31,6 +31,18 @@ pub mod spr {
 pub mod render {
     include!("../../quake/source/src/render.rs");
 }
+pub mod progs {
+    include!("../../quake/source/src/progs.rs");
+}
+pub mod physics {
+    include!("../../quake/source/src/physics.rs");
+}
+pub mod protocol {
+    include!("../../quake/source/src/protocol.rs");
+}
+pub mod world {
+    include!("../../quake/source/src/world.rs");
+}
 pub mod overlay {
     include!("../../quake/source/src/overlay.rs");
 }
@@ -42,4 +54,5 @@ pub mod runtime {
 mod dev_tests {
     pub mod milestone1;
     pub mod milestone2;
+    pub mod milestone3;
 }

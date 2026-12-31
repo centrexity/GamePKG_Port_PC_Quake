@@ -151,12 +151,13 @@ Rationale:
   - Synthetic BSP v29 + MDL + SPR rendering tests in `dev/` (1x–4x scale, depth
     occlusion, PVS visibility, lightmap modulation, sky/water animation).
   - Verified: 9 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
-- [ ] **Milestone 3 — QuakeC (`progs.dat`) VM + Builtins + Server/Client + Demo Playback**
-  - `progs.rs`, `physics.rs`, `protocol.rs`, `world.rs`, `quake.rs`.
+- [x] **Milestone 3 — QuakeC (`progs.dat`) VM + Builtins + Server/Client + Demo Playback**
+  - `progs.rs`, `physics.rs`, `protocol.rs`, `world.rs`.
   - Full QuakeC v6 bytecode interpreter, builtin table, hull collision/physics,
     protocol v15 parser, and `.dem` demo playback (`demo1.dem`–`demo3.dem`).
   - Synthetic `progs.dat` bytecode & builtin execution tests, hull trace tests,
     and synthetic `.dem` playback determinism tests in `dev/`.
+  - Verified: 12 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
 - [ ] **Milestone 4 — Full Input (Mouse-Look, Keyboard, Gamepad) + Menus + Gameplay + Scoped Saves**
   - `input.rs`, Quake menu system, key rebinding, mouse-look, gamepad merging,
     atomic scoped save/load slots via GamePKG save grant (`file_open`/`file_write`/
