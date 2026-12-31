@@ -4,11 +4,15 @@
 use crate::bsp::{BspClipNode, BspModel, CONTENTS_EMPTY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, CONTENTS_WATER};
 use crate::progs::{
     BuiltinEffects, BuiltinTraceResult, ProgsVm, EV_ABSMAX, EV_ABSMIN, EV_ANGLES, EV_AVELOCITY,
-    EV_BUTTON2, EV_FLAGS, EV_GROUNDENTITY, EV_LTIME, EV_MAXS, EV_MINS, EV_MOVETYPE, EV_NEXTTHINK,
-    EV_ORIGIN, EV_SOLID, EV_THINK, EV_TOUCH, EV_VELOCITY, EV_V_ANGLE, EV_WATERLEVEL, EV_WATERTYPE,
-    GL_FRAMETIME, GL_OTHER, GL_SELF, GL_TIME,
+    EV_BLOCKED, EV_BUTTON2, EV_ENEMY, EV_FLAGS, EV_GOALENTITY, EV_GROUNDENTITY, EV_IDEAL_YAW,
+    EV_LTIME, EV_MAXS, EV_MINS, EV_MOVETYPE, EV_NEXTTHINK, EV_ORIGIN, EV_SOLID, EV_THINK,
+    EV_TOUCH, EV_VELOCITY, EV_V_ANGLE, EV_WATERLEVEL, EV_WATERTYPE, EV_YAW_SPEED, GL_FRAMETIME,
+    GL_OTHER, GL_SELF, GL_TIME,
 };
-use crate::qmath::{angle_vectors, vec3_add, vec3_dot, vec3_length, vec3_ma, vec3_scale, vec3_sub};
+use crate::qmath::{
+    angle_vectors, anglemod, vec3_add, vec3_dot, vec3_length, vec3_ma, vec3_scale, vec3_sub,
+    DEG2RAD,
+};
 
 pub const DIST_EPSILON: f32 = 0.03125;
 pub const STOP_EPSILON: f32 = 0.1;
@@ -37,7 +41,10 @@ pub const FL_SWIM: i32 = 2;
 pub const FL_CLIENT: i32 = 8;
 pub const FL_INWATER: i32 = 16;
 pub const FL_MONSTER: i32 = 32;
+pub const FL_GODMODE: i32 = 64;
+pub const FL_NOTARGET: i32 = 128;
 pub const FL_ONGROUND: i32 = 512;
+pub const FL_PARTIALGROUND: i32 = 1024;
 pub const FL_WATERJUMP: i32 = 2048;
 pub const FL_JUMPRELEASED: i32 = 4096;
 
@@ -343,7 +350,7 @@ fn trace_swept_aabb(
         let d = p1 - p0;
         let lo = box_mins[axis];
         let hi = box_maxs[axis];
-        if p0 < lo || p0 > hi {
+        if p0 <= lo + 0.01 || p0 >= hi - 0.01 {
             inside = false;
         }
         if d.abs() < 0.000001 {
@@ -1032,16 +1039,12 @@ pub fn sv_physics(
             } else {
                 dt
             };
-            if movetime > 0.0 {
-                let vel = vm.edicts[i].get_vec3(EV_VELOCITY);
-                if vel[0] != 0.0 || vel[1] != 0.0 || vel[2] != 0.0 {
-                    let org = vm.edicts[i].get_vec3(EV_ORIGIN);
-                    vm.edicts[i].set_vec3(EV_ORIGIN, vec3_ma(org, movetime, vel));
-                    link_edict_bounds(vm, i);
-                }
-                vm.edicts[i].set_f32(EV_LTIME, ltime + movetime);
-            }
-            if thinktime > 0.0 && ltime + movetime >= thinktime {
+            let moved_ok = if movetime > 0.0 {
+                sv_push_move(bsp, vm, i, movetime, fx)
+            } else {
+                true
+            };
+            if moved_ok && thinktime > 0.0 && vm.edicts[i].get_f32(EV_LTIME) >= thinktime {
                 let think_fn = vm.edicts[i].get_i32(EV_THINK) as usize;
                 vm.edicts[i].set_f32(EV_NEXTTHINK, 0.0);
                 if think_fn > 0 {
@@ -1191,5 +1194,505 @@ pub fn sv_physics(
         }
 
         i = i + 1;
+    }
+}
+
+// Authentic WinQuake SV_PushMove: carries standing riders and overlapping entities,
+// reverting and invoking EV_BLOCKED if a pushed entity becomes stuck in solid.
+fn sv_push_move(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    pusher: usize,
+    movetime: f32,
+    fx: &mut BuiltinEffects,
+) -> bool {
+    let vel = vm.edicts[pusher].get_vec3(EV_VELOCITY);
+    let ltime = vm.edicts[pusher].get_f32(EV_LTIME);
+    if vel[0] == 0.0 && vel[1] == 0.0 && vel[2] == 0.0 {
+        vm.edicts[pusher].set_f32(EV_LTIME, ltime + movetime);
+        return true;
+    }
+
+    let delta = vec3_scale(vel, movetime);
+    let old_org = vm.edicts[pusher].get_vec3(EV_ORIGIN);
+    let p_mins = vm.edicts[pusher].get_vec3(EV_MINS);
+    let p_maxs = vm.edicts[pusher].get_vec3(EV_MAXS);
+    let new_org = vec3_add(old_org, delta);
+    let p_absmin = [
+        new_org[0] + p_mins[0] - 1.0,
+        new_org[1] + p_mins[1] - 1.0,
+        new_org[2] + p_mins[2] - 1.0,
+    ];
+    let p_absmax = [
+        new_org[0] + p_maxs[0] + 1.0,
+        new_org[1] + p_maxs[1] + 1.0,
+        new_org[2] + p_maxs[2] + 1.0,
+    ];
+
+    // Move pusher to destination first and link its new bounds.
+    vm.edicts[pusher].set_vec3(EV_ORIGIN, new_org);
+    link_edict_bounds(vm, pusher);
+
+    let mut pushed_ids: Vec<usize> = Vec::new();
+    let mut pushed_orgs: Vec<[f32; 3]> = Vec::new();
+    let mut blocker: Option<usize> = None;
+
+    let mut e: usize = 1;
+    while e < vm.num_edicts {
+        if e == pusher || vm.edicts[e].free {
+            e = e + 1;
+            continue;
+        }
+        let mt = vm.edicts[e].get_f32(EV_MOVETYPE) as i32;
+        if mt == MOVETYPE_PUSH || mt == MOVETYPE_NONE || mt == MOVETYPE_NOCLIP {
+            e = e + 1;
+            continue;
+        }
+        let fl = vm.edicts[e].get_f32(EV_FLAGS) as i32;
+        let standing_on = (fl & FL_ONGROUND) != 0
+            && vm.edicts[e].get_i32(EV_GROUNDENTITY) == (pusher as i32);
+        let e_amin = vm.edicts[e].get_vec3(EV_ABSMIN);
+        let e_amax = vm.edicts[e].get_vec3(EV_ABSMAX);
+        let overlapping = e_amin[0] <= p_absmax[0]
+            && e_amax[0] >= p_absmin[0]
+            && e_amin[1] <= p_absmax[1]
+            && e_amax[1] >= p_absmin[1]
+            && e_amin[2] <= p_absmax[2]
+            && e_amax[2] >= p_absmin[2];
+
+        if standing_on || overlapping {
+            let e_old = vm.edicts[e].get_vec3(EV_ORIGIN);
+            let e_new = vec3_add(e_old, delta);
+            let e_mins = vm.edicts[e].get_vec3(EV_MINS);
+            let e_maxs = vm.edicts[e].get_vec3(EV_MAXS);
+            pushed_ids.push(e);
+            pushed_orgs.push(e_old);
+            vm.edicts[e].set_vec3(EV_ORIGIN, e_new);
+            link_edict_bounds(vm, e);
+
+            // Check if pushing crushed the entity into solid geometry (world or another brush).
+            let test_tr = sv_move(bsp, vm, e_new, e_mins, e_maxs, e_new, MOVE_NORMAL, e);
+            if test_tr.startsolid {
+                blocker = Some(e);
+                break;
+            }
+        }
+        e = e + 1;
+    }
+
+    if let Some(blk) = blocker {
+        // Revert pusher and all moved riders, then invoke pusher.blocked(other = blocker).
+        vm.edicts[pusher].set_vec3(EV_ORIGIN, old_org);
+        link_edict_bounds(vm, pusher);
+        let mut k: usize = 0;
+        while k < pushed_ids.len() {
+            let eid = pushed_ids[k];
+            vm.edicts[eid].set_vec3(EV_ORIGIN, pushed_orgs[k]);
+            link_edict_bounds(vm, eid);
+            k = k + 1;
+        }
+        let blocked_fn = vm.edicts[pusher].get_i32(EV_BLOCKED) as usize;
+        if blocked_fn > 0 {
+            let old_self = vm.get_global_i32(GL_SELF);
+            let old_other = vm.get_global_i32(GL_OTHER);
+            vm.set_global_i32(GL_SELF, pusher as i32);
+            vm.set_global_i32(GL_OTHER, blk as i32);
+            let _ = vm.execute_program_with_bsp(blocked_fn, fx, Some(bsp));
+            vm.set_global_i32(GL_SELF, old_self);
+            vm.set_global_i32(GL_OTHER, old_other);
+        }
+        return false;
+    }
+
+    vm.edicts[pusher].set_f32(EV_LTIME, ltime + movetime);
+    true
+}
+
+// Authentic WinQuake SV_CheckBottom (sv_move.c): verifies monster footing on solid ground.
+pub fn sv_check_bottom(bsp: &BspModel, vm: &ProgsVm, ent_idx: usize) -> bool {
+    if ent_idx >= vm.edicts.len() || vm.edicts[ent_idx].free {
+        return false;
+    }
+    let org = vm.edicts[ent_idx].get_vec3(EV_ORIGIN);
+    let mins = vm.edicts[ent_idx].get_vec3(EV_MINS);
+    let maxs = vm.edicts[ent_idx].get_vec3(EV_MAXS);
+    let bmins = vec3_add(org, mins);
+    let bmaxs = vec3_add(org, maxs);
+
+    let head = if bsp.submodels.is_empty() {
+        0
+    } else {
+        bsp.submodels[0].headnode[0]
+    };
+
+    // Fast path: if all 4 bottom corners are in solid 1 unit below feet, footing is solid.
+    let mut all_solid = true;
+    let corners_x = [bmins[0], bmaxs[0]];
+    let corners_y = [bmins[1], bmaxs[1]];
+    let check_z = bmins[2] - 1.0;
+    let mut ix: usize = 0;
+    while ix < 2 {
+        let mut iy: usize = 0;
+        while iy < 2 {
+            if hull_point_contents(bsp, 0, head, [corners_x[ix], corners_y[iy], check_z])
+                != CONTENTS_SOLID
+            {
+                all_solid = false;
+                break;
+            }
+            iy = iy + 1;
+        }
+        if !all_solid {
+            break;
+        }
+        ix = ix + 1;
+    }
+    if all_solid {
+        return true;
+    }
+
+    // Full path: trace center and 4 corners down by 2 * STEPSIZE.
+    let mid_x = (bmins[0] + bmaxs[0]) * 0.5;
+    let mid_y = (bmins[1] + bmaxs[1]) * 0.5;
+    let start_z = bmins[2] + 1.0;
+    let stop_z = bmins[2] - 2.0 * STEPSIZE;
+    let mid_tr = sv_move(
+        bsp,
+        vm,
+        [mid_x, mid_y, start_z],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [mid_x, mid_y, stop_z],
+        MOVE_NOMONSTERS,
+        ent_idx,
+    );
+    if mid_tr.fraction == 1.0 {
+        return false;
+    }
+    let mid_floor = mid_tr.endpos[2];
+
+    ix = 0;
+    while ix < 2 {
+        let mut iy: usize = 0;
+        while iy < 2 {
+            let ctr = sv_move(
+                bsp,
+                vm,
+                [corners_x[ix], corners_y[iy], start_z],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [corners_x[ix], corners_y[iy], stop_z],
+                MOVE_NOMONSTERS,
+                ent_idx,
+            );
+            if ctr.fraction == 1.0 || mid_floor - ctr.endpos[2] > STEPSIZE {
+                return false;
+            }
+            iy = iy + 1;
+        }
+        ix = ix + 1;
+    }
+    true
+}
+
+// Authentic WinQuake SV_movestep (sv_move.c): ground stair-stepping, ledge guard,
+// and swimming/flying vertical pursuit.
+pub fn sv_movestep(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    ent_idx: usize,
+    step_xy: [f32; 2],
+    relink: bool,
+    fx: &mut BuiltinEffects,
+) -> bool {
+    if ent_idx >= vm.edicts.len() || vm.edicts[ent_idx].free {
+        return false;
+    }
+    let oldorg = vm.edicts[ent_idx].get_vec3(EV_ORIGIN);
+    let mins = vm.edicts[ent_idx].get_vec3(EV_MINS);
+    let maxs = vm.edicts[ent_idx].get_vec3(EV_MAXS);
+    let mut flags = vm.edicts[ent_idx].get_f32(EV_FLAGS) as i32;
+
+    // Flying and swimming monsters move freely in 3D toward enemy height.
+    if (flags & (FL_SWIM | FL_FLY)) != 0 {
+        let enemy = vm.edicts[ent_idx].get_i32(EV_ENEMY) as usize;
+        let mut attempt: usize = 0;
+        while attempt < 2 {
+            let mut neworg = [oldorg[0] + step_xy[0], oldorg[1] + step_xy[1], oldorg[2]];
+            if attempt == 0 && enemy > 0 && enemy < vm.num_edicts && !vm.edicts[enemy].free {
+                let dz = oldorg[2] - vm.edicts[enemy].get_vec3(EV_ORIGIN)[2];
+                if dz > 40.0 {
+                    neworg[2] = neworg[2] - 8.0;
+                } else if dz < 30.0 {
+                    neworg[2] = neworg[2] + 8.0;
+                }
+            }
+            let tr = sv_move(bsp, vm, oldorg, mins, maxs, neworg, MOVE_NORMAL, ent_idx);
+            if tr.fraction == 1.0 && !tr.startsolid {
+                if (flags & FL_SWIM) != 0 {
+                    let head = if bsp.submodels.is_empty() {
+                        0
+                    } else {
+                        bsp.submodels[0].headnode[0]
+                    };
+                    if hull_point_contents(bsp, 0, head, tr.endpos) == CONTENTS_EMPTY {
+                        return false;
+                    }
+                }
+                vm.edicts[ent_idx].set_vec3(EV_ORIGIN, tr.endpos);
+                link_edict_bounds(vm, ent_idx);
+                if relink {
+                    sv_touch_triggers(bsp, vm, ent_idx, fx);
+                }
+                return true;
+            }
+            if enemy == 0 {
+                break;
+            }
+            attempt = attempt + 1;
+        }
+        return false;
+    }
+
+    // Ground monsters: step up by STEPSIZE, then trace down by 2 * STEPSIZE.
+    let step_start = [oldorg[0] + step_xy[0], oldorg[1] + step_xy[1], oldorg[2] + STEPSIZE];
+    let step_end = [step_start[0], step_start[1], oldorg[2] - STEPSIZE];
+    let mut tr = sv_move(bsp, vm, step_start, mins, maxs, step_end, MOVE_NORMAL, ent_idx);
+    if tr.allsolid {
+        return false;
+    }
+    if tr.startsolid {
+        let flat_start = [step_start[0], step_start[1], oldorg[2]];
+        tr = sv_move(bsp, vm, flat_start, mins, maxs, step_end, MOVE_NORMAL, ent_idx);
+        if tr.allsolid || tr.startsolid {
+            return false;
+        }
+    }
+    if tr.fraction == 1.0 {
+        if (flags & FL_PARTIALGROUND) != 0 {
+            vm.edicts[ent_idx].set_vec3(
+                EV_ORIGIN,
+                [oldorg[0] + step_xy[0], oldorg[1] + step_xy[1], oldorg[2]],
+            );
+            flags = flags & !FL_ONGROUND;
+            vm.edicts[ent_idx].set_f32(EV_FLAGS, flags as f32);
+            link_edict_bounds(vm, ent_idx);
+            if relink {
+                sv_touch_triggers(bsp, vm, ent_idx, fx);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    vm.edicts[ent_idx].set_vec3(EV_ORIGIN, tr.endpos);
+    if !sv_check_bottom(bsp, vm, ent_idx) {
+        if (flags & FL_PARTIALGROUND) != 0 {
+            link_edict_bounds(vm, ent_idx);
+            if relink {
+                sv_touch_triggers(bsp, vm, ent_idx, fx);
+            }
+            return true;
+        }
+        vm.edicts[ent_idx].set_vec3(EV_ORIGIN, oldorg);
+        return false;
+    }
+
+    if (flags & FL_PARTIALGROUND) != 0 {
+        flags = flags & !FL_PARTIALGROUND;
+    }
+    flags = flags | FL_ONGROUND;
+    vm.edicts[ent_idx].set_f32(EV_FLAGS, flags as f32);
+    vm.edicts[ent_idx].set_i32(EV_GROUNDENTITY, tr.ent_idx);
+    link_edict_bounds(vm, ent_idx);
+    if relink {
+        sv_touch_triggers(bsp, vm, ent_idx, fx);
+    }
+    true
+}
+
+fn sv_change_yaw_internal(vm: &mut ProgsVm, ent_idx: usize) {
+    let mut angles = vm.edicts[ent_idx].get_vec3(EV_ANGLES);
+    let current = anglemod(angles[1]);
+    let ideal = vm.edicts[ent_idx].get_f32(EV_IDEAL_YAW);
+    let mut speed = vm.edicts[ent_idx].get_f32(EV_YAW_SPEED);
+    if speed <= 0.0 {
+        speed = 20.0;
+    }
+    let mut move_delta = ideal - current;
+    if ideal > current {
+        if move_delta >= 180.0 {
+            move_delta = move_delta - 360.0;
+        }
+    } else if move_delta <= -180.0 {
+        move_delta = move_delta + 360.0;
+    }
+    if move_delta > 0.0 {
+        if move_delta > speed {
+            move_delta = speed;
+        }
+    } else if move_delta < -speed {
+        move_delta = -speed;
+    }
+    angles[1] = anglemod(current + move_delta);
+    vm.edicts[ent_idx].set_vec3(EV_ANGLES, angles);
+}
+
+pub fn sv_step_direction(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    ent_idx: usize,
+    yaw_deg: f32,
+    dist: f32,
+    fx: &mut BuiltinEffects,
+) -> bool {
+    vm.edicts[ent_idx].set_f32(EV_IDEAL_YAW, yaw_deg);
+    sv_change_yaw_internal(vm, ent_idx);
+    let rad = yaw_deg * DEG2RAD;
+    let step_xy = [rad.cos() * dist, rad.sin() * dist];
+    let oldorg = vm.edicts[ent_idx].get_vec3(EV_ORIGIN);
+    if sv_movestep(bsp, vm, ent_idx, step_xy, false, fx) {
+        let cur_yaw = vm.edicts[ent_idx].get_vec3(EV_ANGLES)[1];
+        let mut delta = cur_yaw - yaw_deg;
+        if delta > 180.0 {
+            delta = delta - 360.0;
+        } else if delta < -180.0 {
+            delta = delta + 360.0;
+        }
+        if delta > 45.0 || delta < -45.0 {
+            vm.edicts[ent_idx].set_vec3(EV_ORIGIN, oldorg);
+        }
+        link_edict_bounds(vm, ent_idx);
+        sv_touch_triggers(bsp, vm, ent_idx, fx);
+        return true;
+    }
+    link_edict_bounds(vm, ent_idx);
+    false
+}
+
+fn sv_close_enough(vm: &ProgsVm, ent: usize, goal: usize, dist: f32) -> bool {
+    let e_min = vm.edicts[ent].get_vec3(EV_ABSMIN);
+    let e_max = vm.edicts[ent].get_vec3(EV_ABSMAX);
+    let g_min = vm.edicts[goal].get_vec3(EV_ABSMIN);
+    let g_max = vm.edicts[goal].get_vec3(EV_ABSMAX);
+    let mut axis: usize = 0;
+    while axis < 3 {
+        if g_min[axis] > e_max[axis] + dist {
+            return false;
+        }
+        if g_max[axis] < e_min[axis] - dist {
+            return false;
+        }
+        axis = axis + 1;
+    }
+    true
+}
+
+fn sv_new_chase_dir(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    ent_idx: usize,
+    goal_idx: usize,
+    dist: f32,
+    fx: &mut BuiltinEffects,
+) {
+    let olddir = anglemod((((vm.edicts[ent_idx].get_f32(EV_IDEAL_YAW) / 45.0) as i32) * 45) as f32);
+    let turnaround = anglemod(olddir - 180.0);
+    let eorg = vm.edicts[ent_idx].get_vec3(EV_ORIGIN);
+    let gorg = vm.edicts[goal_idx].get_vec3(EV_ORIGIN);
+    let deltax = gorg[0] - eorg[0];
+    let deltay = gorg[1] - eorg[1];
+
+    let d1 = if deltax > 10.0 {
+        0.0f32
+    } else if deltax < -10.0 {
+        180.0
+    } else {
+        -1.0
+    };
+    let d2 = if deltay < -10.0 {
+        270.0f32
+    } else if deltay > 10.0 {
+        90.0
+    } else {
+        -1.0
+    };
+
+    // Try direct diagonal first.
+    if d1 >= 0.0 && d2 >= 0.0 {
+        let diag = if d1 == 0.0 {
+            if d2 == 90.0 { 45.0 } else { 315.0 }
+        } else if d2 == 90.0 {
+            135.0
+        } else {
+            225.0
+        };
+        if diag != turnaround && sv_step_direction(bsp, vm, ent_idx, diag, dist, fx) {
+            return;
+        }
+    }
+
+    // Try primary & secondary cardinal directions.
+    let (first_d, second_d) = if deltay.abs() > deltax.abs() {
+        (d2, d1)
+    } else {
+        (d1, d2)
+    };
+    if first_d >= 0.0 && first_d != turnaround && sv_step_direction(bsp, vm, ent_idx, first_d, dist, fx) {
+        return;
+    }
+    if second_d >= 0.0 && second_d != turnaround && sv_step_direction(bsp, vm, ent_idx, second_d, dist, fx) {
+        return;
+    }
+    if olddir >= 0.0 && sv_step_direction(bsp, vm, ent_idx, olddir, dist, fx) {
+        return;
+    }
+
+    // Sweep 45-degree compass increments around obstacle.
+    let mut tdir: f32 = 0.0;
+    while tdir <= 315.0 {
+        if tdir != turnaround && sv_step_direction(bsp, vm, ent_idx, tdir, dist, fx) {
+            return;
+        }
+        tdir = tdir + 45.0;
+    }
+    if turnaround >= 0.0 && sv_step_direction(bsp, vm, ent_idx, turnaround, dist, fx) {
+        return;
+    }
+    vm.edicts[ent_idx].set_f32(EV_IDEAL_YAW, olddir);
+    if !sv_check_bottom(bsp, vm, ent_idx) {
+        let fl = (vm.edicts[ent_idx].get_f32(EV_FLAGS) as i32) | FL_PARTIALGROUND;
+        vm.edicts[ent_idx].set_f32(EV_FLAGS, fl as f32);
+    }
+}
+
+// Authentic WinQuake SV_MoveToGoal (sv_move.c).
+pub fn sv_move_to_goal(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    ent_idx: usize,
+    dist: f32,
+    fx: &mut BuiltinEffects,
+) {
+    if ent_idx >= vm.edicts.len() || vm.edicts[ent_idx].free {
+        return;
+    }
+    let flags = vm.edicts[ent_idx].get_f32(EV_FLAGS) as i32;
+    if (flags & (FL_ONGROUND | FL_FLY | FL_SWIM)) == 0 {
+        return;
+    }
+    let enemy = vm.edicts[ent_idx].get_i32(EV_ENEMY) as usize;
+    if enemy > 0 && enemy < vm.num_edicts && !vm.edicts[enemy].free && sv_close_enough(vm, ent_idx, enemy, dist) {
+        return;
+    }
+    let goal = vm.edicts[ent_idx].get_i32(EV_GOALENTITY) as usize;
+    let ideal = vm.edicts[ent_idx].get_f32(EV_IDEAL_YAW);
+    let rand_turn = (fx.next_random() * 4.0) as i32 == 0;
+    if rand_turn || !sv_step_direction(bsp, vm, ent_idx, ideal, dist, fx) {
+        if goal > 0 && goal < vm.num_edicts && !vm.edicts[goal].free {
+            sv_new_chase_dir(bsp, vm, ent_idx, goal, dist, fx);
+        } else if enemy > 0 && enemy < vm.num_edicts && !vm.edicts[enemy].free {
+            sv_new_chase_dir(bsp, vm, ent_idx, enemy, dist, fx);
+        }
     }
 }

@@ -77,4 +77,5 @@ mod dev_tests {
     pub mod milestone5;
     pub mod milestone6;
     pub mod milestone7_exact_opt;
+    pub mod milestone8_gameplay_fidelity;
 }

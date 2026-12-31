@@ -208,14 +208,36 @@ Rationale:
     and `gamepkg pack` / `gamepkg verify` / `gamepkg install` /
     `gamepkg build com.gamepkg.quake --optimized` all pass cleanly.
     - Headless release benchmark (`milestone7_exact_opt`, synthetic lit BSP+dlight+water+MDL+SPR+particles):
-      - `1x` (`320x200`): `~493 us` 3D + `~16 us` SIMD RGBA8 (`~0.51 ms` total)
-      - `2x` (`640x400`): `~1,868 us` 3D + `~65 us` SIMD RGBA8 (`~1.93 ms` total)
-      - `4x` (`1280x800`): `~7,027 us` 3D + `~296 us` SIMD RGBA8 (`~7.32 ms` total)
-      - `48 kHz` SIMD audio (4 spatial channels, 800 stereo frames): `~10 us`
+      - `1x` (`320x200`): `~486 us` 3D + `~16 us` SIMD RGBA8 (`~0.50 ms` total)
+      - `2x` (`640x400`): `~1,887 us` 3D + `~67 us` SIMD RGBA8 (`~1.95 ms` total)
+      - `4x` (`1280x800`): `~7,641 us` 3D + `~331 us` SIMD RGBA8 (`~7.97 ms` total)
+      - `48 kHz` SIMD audio (4 spatial channels, 800 stereo frames): `~11 us`
+- [x] **Milestone 8 — Retail Gameplay & Visual Fidelity Completeness Pass**
+  - **Monster AI & navigation (`physics.rs`, `progs.rs`):** Authentic `SV_CheckBottom`,
+    `SV_movestep` (18-unit stair stepping, ledge guard, flying/swimming vertical chase),
+    `SV_MoveToGoal` (8-direction cardinal/diagonal obstacle steering), PVS + `FL_NOTARGET`
+    `PF_checkclient`, and vertical cone auto-aim `PF_aim`.
+  - **Moving brush physics (`physics.rs`):** Authentic `SV_PushMove` carrying standing
+    riders and overlapping entities on elevators/doors, reverting and invoking `EV_BLOCKED`
+    when crushed into solid geometry, with strict flush-surface interior testing.
+  - **QuakeC single-player effects & lighting (`world.rs`, `render.rs`):** Live `fx.msg_buf`
+    dispatch into `parse_server_message` (activating QuakeC `Write*` `TE_EXPLOSION`,
+    `TE_GUNSHOT`, `TE_SPIKE`, `TE_TELEPORT`, `TE_LIGHTNING1..3`, `SVC_INTERMISSION`,
+    monster/secret counters), Z-buffered 3D lightning beams (`render_beams`),
+    BSP floor lightmap + dynamic light sampling (`R_LightPoint` / `sample_light_point`)
+    for static/dynamic/viewmodel MDLs, `V_CalcBob` camera bob, `EV_PUNCHANGLE`/`EV_FIXANGLE`,
+    and `r_drawviewmodel` cvar support.
+  - **Level transitions, cheats & pacing (`world.rs`, `quake.rs`, `runtime.rs`):**
+    `parm1..parm16` carry-over via `SetChangeParms` / `SetNewParms` / `PF_setspawnparms`
+    across `changelevel`, full `give h/a/s/n/r/c/2..8`, `notarget`, and `fly` cheats,
+    and 250 ms spiral-of-death tick pacing clamp in `game_main`.
+  - **Verified:** 31/31 `dev/` unit, exactness, gameplay & benchmark tests pass
+    (`cargo test --release`), and `gamepkg pack` / `gamepkg verify` / `gamepkg install` /
+    `gamepkg build com.gamepkg.quake --optimized` all pass cleanly.
   - Pending manual qualification outside CI: interactive playthrough against
     real user-supplied retail/shareware `PAK0.PAK` / `PAK1.PAK`, physical
     Vulkan desktop frame-time/audio/controller testing, and real LAN/WAN UDP
     interoperability against upstream WinQuake/QuakeSpasm.
-- [ ] **Future (Phase 8, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
+- [ ] **Future (Phase 9, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
   - Hardware Vulkan pipelines compiled from signed Slang shaders with depth + MSAA
     once qualified on a physical Vulkan desktop.

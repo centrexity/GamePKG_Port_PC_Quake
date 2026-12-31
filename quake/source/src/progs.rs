@@ -3,11 +3,14 @@
 // (pr_comp.h, progdefs.q1, pr_edict.c, pr_exec.c, pr_cmds.c).
 
 use crate::bsp::{BspModel, CONTENTS_EMPTY};
-use crate::physics::{hull_point_contents, sv_move, MOVE_NOMONSTERS, MOVE_NORMAL};
+use crate::physics::{
+    hull_point_contents, sv_check_bottom, sv_move, sv_move_to_goal, sv_movestep, FL_NOTARGET,
+    MOVE_NOMONSTERS, MOVE_NORMAL,
+};
 use crate::qmath::{
     angle_vectors, anglemod, ascii_eq_ignore_case, cstr_from_fixed, format_f32_compact,
-    parse_f32_simple, read_i16_le, read_i32_le, read_u16_le, vec3_length, vec3_normalize,
-    vectoangles, RAD2DEG,
+    parse_f32_simple, read_i16_le, read_i32_le, read_u16_le, vec3_dot, vec3_length,
+    vec3_normalize, vec3_sub, vectoangles, RAD2DEG,
 };
 
 pub const PROG_VERSION: i32 = 6;
@@ -401,6 +404,7 @@ pub struct BuiltinEffects {
     pub rng_state: u32,
     pub cvar_lookup_names: Vec<String>,
     pub cvar_lookup_vals: Vec<f32>,
+    pub spawn_parms: [f32; 16],
     pub last_error: Option<String>,
 }
 
@@ -424,6 +428,7 @@ impl BuiltinEffects {
             rng_state: 0x1357_9bdf,
             cvar_lookup_names: Vec::new(),
             cvar_lookup_vals: Vec::new(),
+            spawn_parms: [0.0; 16],
             last_error: None,
         }
     }
@@ -1673,12 +1678,7 @@ impl ProgsVm {
                 self.set_trace_globals(&tr);
             }
             BuiltinOp::CHECKCLIENT => {
-                let player = if self.num_edicts > 1 && !self.edicts[1].free {
-                    1
-                } else {
-                    0
-                };
-                self.set_global_i32(OFS_RETURN, player);
+                self.builtin_checkclient(bsp);
             }
             BuiltinOp::FIND => {
                 let start_ent = (self.get_global_i32(OFS_PARM0) as usize) + 1;
@@ -1768,22 +1768,15 @@ impl ProgsVm {
                 let yaw = self.get_global_f32(OFS_PARM0) * (3.14159265 / 180.0);
                 let dist = self.get_global_f32(OFS_PARM1);
                 if self_ent < self.edicts.len() {
-                    let org = self.edicts[self_ent].get_vec3(EV_ORIGIN);
-                    let target = [org[0] + yaw.cos() * dist, org[1] + yaw.sin() * dist, org[2]];
+                    let step_xy = [yaw.cos() * dist, yaw.sin() * dist];
                     let moved = match bsp {
-                        Some(world_bsp) => {
-                            let mins = self.edicts[self_ent].get_vec3(EV_MINS);
-                            let maxs = self.edicts[self_ent].get_vec3(EV_MAXS);
-                            let tr = sv_move(world_bsp, self, org, mins, maxs, target, MOVE_NORMAL, self_ent);
-                            if tr.fraction == 1.0 && !tr.startsolid {
-                                self.edicts[self_ent].set_vec3(EV_ORIGIN, tr.endpos);
-                                true
-                            } else {
-                                false
-                            }
-                        }
+                        Some(world_bsp) => sv_movestep(world_bsp, self, self_ent, step_xy, true, fx),
                         None => {
-                            self.edicts[self_ent].set_vec3(EV_ORIGIN, target);
+                            let org = self.edicts[self_ent].get_vec3(EV_ORIGIN);
+                            self.edicts[self_ent].set_vec3(
+                                EV_ORIGIN,
+                                [org[0] + step_xy[0], org[1] + step_xy[1], org[2]],
+                            );
                             true
                         }
                     };
@@ -1849,7 +1842,12 @@ impl ProgsVm {
                 self.set_global_f32(OFS_RETURN, f.ceil());
             }
             BuiltinOp::CHECKBOTTOM => {
-                self.set_global_f32(OFS_RETURN, 1.0);
+                let ent = self.get_global_i32(OFS_PARM0) as usize;
+                let ok = match bsp {
+                    Some(world_bsp) => sv_check_bottom(world_bsp, self, ent),
+                    None => true,
+                };
+                self.set_global_f32(OFS_RETURN, if ok { 1.0 } else { 0.0 });
             }
             BuiltinOp::POINTCONTENTS => {
                 let p = self.get_global_vec3(OFS_PARM0);
@@ -1871,8 +1869,7 @@ impl ProgsVm {
                 self.set_global_f32(OFS_RETURN, f.abs());
             }
             BuiltinOp::AIM => {
-                let fwd = self.get_global_vec3(GL_V_FORWARD);
-                self.set_global_vec3(OFS_RETURN, fwd);
+                self.builtin_aim(fx, bsp);
             }
             BuiltinOp::CVAR => {
                 let name = self.string_at(self.get_global_i32(OFS_PARM0));
@@ -1983,11 +1980,17 @@ impl ProgsVm {
                 let dist = self.get_global_f32(OFS_PARM0);
                 let self_ent = self.get_global_i32(GL_SELF) as usize;
                 if self_ent < self.edicts.len() {
-                    let yaw = self.edicts[self_ent].get_vec3(EV_ANGLES)[1] * (3.14159265 / 180.0);
-                    let mut org = self.edicts[self_ent].get_vec3(EV_ORIGIN);
-                    org[0] = org[0] + yaw.cos() * dist;
-                    org[1] = org[1] + yaw.sin() * dist;
-                    self.edicts[self_ent].set_vec3(EV_ORIGIN, org);
+                    match bsp {
+                        Some(world_bsp) => sv_move_to_goal(world_bsp, self, self_ent, dist, fx),
+                        None => {
+                            let yaw = self.edicts[self_ent].get_vec3(EV_ANGLES)[1]
+                                * (3.14159265 / 180.0);
+                            let mut org = self.edicts[self_ent].get_vec3(EV_ORIGIN);
+                            org[0] = org[0] + yaw.cos() * dist;
+                            org[1] = org[1] + yaw.sin() * dist;
+                            self.edicts[self_ent].set_vec3(EV_ORIGIN, org);
+                        }
+                    }
                 }
             }
             BuiltinOp::PRECACHE_FILE => {
@@ -2035,8 +2038,117 @@ impl ProgsVm {
                     is_ambient: true,
                 });
             }
-            BuiltinOp::SETSPAWNPARMS | BuiltinOp::NONE => {}
+            BuiltinOp::SETSPAWNPARMS => {
+                let mut pi: usize = 0;
+                while pi < 16 {
+                    self.set_global_f32(GL_PARM1 + pi, fx.spawn_parms[pi]);
+                    pi = pi + 1;
+                }
+            }
+            BuiltinOp::NONE => {}
         }
+    }
+
+    fn builtin_checkclient(&mut self, bsp: Option<&BspModel>) {
+        // Authentic WinQuake PF_checkclient: PVS check + FL_NOTARGET gating.
+        let mut found_player: i32 = 0;
+        if self.num_edicts > 1 && !self.edicts[1].free {
+            let pflags = self.edicts[1].get_f32(EV_FLAGS) as i32;
+            if (pflags & FL_NOTARGET) == 0 {
+                let self_ent = self.get_global_i32(GL_SELF) as usize;
+                match bsp {
+                    Some(world_bsp) => {
+                        if self_ent < self.edicts.len() && !world_bsp.leafs.is_empty() {
+                            let sorg = self.edicts[self_ent].get_vec3(EV_ORIGIN);
+                            let svofs = self.edicts[self_ent].get_vec3(EV_VIEW_OFS);
+                            let seye = [sorg[0] + svofs[0], sorg[1] + svofs[1], sorg[2] + svofs[2]];
+                            let porg = self.edicts[1].get_vec3(EV_ORIGIN);
+                            let pvofs = self.edicts[1].get_vec3(EV_VIEW_OFS);
+                            let peye = [porg[0] + pvofs[0], porg[1] + pvofs[1], porg[2] + pvofs[2]];
+                            let sleaf = world_bsp.point_in_leaf(seye);
+                            let pleaf = world_bsp.point_in_leaf(peye);
+                            let pvs = world_bsp.leaf_pvs(pleaf);
+                            if BspModel::pvs_leaf_visible(&pvs, sleaf) {
+                                found_player = 1;
+                            }
+                        } else {
+                            found_player = 1;
+                        }
+                    }
+                    None => {
+                        found_player = 1;
+                    }
+                }
+            }
+        }
+        self.set_global_i32(OFS_RETURN, found_player);
+    }
+
+    fn builtin_aim(&mut self, fx: &BuiltinEffects, bsp: Option<&BspModel>) {
+        // Authentic WinQuake PF_aim: vertical/cone auto-aim toward visible damageable entities.
+        let ent = self.get_global_i32(OFS_PARM0) as usize;
+        let fwd = self.get_global_vec3(GL_V_FORWARD);
+        let mut best_dir = fwd;
+        if let Some(world_bsp) = bsp {
+            if ent < self.edicts.len() && !self.edicts[ent].free {
+                let mut start = self.edicts[ent].get_vec3(EV_ORIGIN);
+                start[2] = start[2] + 20.0;
+                let end_fwd = [
+                    start[0] + fwd[0] * 2048.0,
+                    start[1] + fwd[1] * 2048.0,
+                    start[2] + fwd[2] * 2048.0,
+                ];
+                let tr0 = sv_move(world_bsp, self, start, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], end_fwd, MOVE_NORMAL, ent);
+                let direct_hit = tr0.ent_idx > 0
+                    && (tr0.ent_idx as usize) < self.edicts.len()
+                    && self.edicts[tr0.ent_idx as usize].get_f32(EV_TAKEDAMAGE) > 0.0;
+                if !direct_hit {
+                    let mut sv_aim = fx.get_cvar_val("sv_aim");
+                    if sv_aim <= 0.0 {
+                        sv_aim = 0.93;
+                    }
+                    let mut best_dist = sv_aim;
+                    let mut check: usize = 1;
+                    while check < self.num_edicts {
+                        if check != ent
+                            && !self.edicts[check].free
+                            && self.edicts[check].get_f32(EV_TAKEDAMAGE) > 0.0
+                        {
+                            let eo = self.edicts[check].get_vec3(EV_ORIGIN);
+                            let emin = self.edicts[check].get_vec3(EV_MINS);
+                            let emax = self.edicts[check].get_vec3(EV_MAXS);
+                            let target = [
+                                eo[0] + 0.5 * (emin[0] + emax[0]),
+                                eo[1] + 0.5 * (emin[1] + emax[1]),
+                                eo[2] + 0.5 * (emin[2] + emax[2]),
+                            ];
+                            let (dir, len) = vec3_normalize(vec3_sub(target, start));
+                            if len > 1.0 && len < 2048.0 {
+                                let dist_dot = vec3_dot(dir, fwd);
+                                if dist_dot > best_dist {
+                                    let tr = sv_move(
+                                        world_bsp,
+                                        self,
+                                        start,
+                                        [0.0, 0.0, 0.0],
+                                        [0.0, 0.0, 0.0],
+                                        target,
+                                        MOVE_NORMAL,
+                                        ent,
+                                    );
+                                    if tr.ent_idx == (check as i32) {
+                                        best_dist = dist_dot;
+                                        best_dir = [fwd[0], fwd[1], dir[2]];
+                                    }
+                                }
+                            }
+                        }
+                        check = check + 1;
+                    }
+                }
+            }
+        }
+        self.set_global_vec3(OFS_RETURN, best_dir);
     }
 
     fn concat_varargs(&self, first_arg: usize) -> String {

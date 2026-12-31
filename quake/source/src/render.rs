@@ -1645,3 +1645,309 @@ pub fn render_particles(
         i = i + 1;
     }
 }
+
+pub struct Beam {
+    pub ent_idx: i32,
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub die: f32,
+    pub color: u8,
+}
+
+fn eval_face_lightmap_at(bsp: &BspModel, face: &BspFace, styles: &LightStyleTable, hit: [f32; 3]) -> Option<f32> {
+    if face.texinfo >= bsp.texinfos.len() {
+        return None;
+    }
+    let ti = &bsp.texinfos[face.texinfo];
+    if (ti.flags & TEX_SPECIAL) != 0 {
+        return None;
+    }
+    let s = (hit[0] * ti.vecs[0][0] + hit[1] * ti.vecs[0][1] + hit[2] * ti.vecs[0][2] + ti.vecs[0][3]) as i32;
+    let t = (hit[0] * ti.vecs[1][0] + hit[1] * ti.vecs[1][1] + hit[2] * ti.vecs[1][2] + ti.vecs[1][3]) as i32;
+    if s < face.texturemins[0]
+        || t < face.texturemins[1]
+        || s > face.texturemins[0] + face.extents[0]
+        || t > face.texturemins[1] + face.extents[1]
+    {
+        return None;
+    }
+    if face.lightofs < 0 || bsp.lighting.is_empty() || face.light_w == 0 || face.light_h == 0 {
+        return Some(160.0);
+    }
+    let ds = ((s - face.texturemins[0]) >> 4) as usize;
+    let dt = ((t - face.texturemins[1]) >> 4) as usize;
+    let cx = if ds >= face.light_w { face.light_w - 1 } else { ds };
+    let cy = if dt >= face.light_h { face.light_h - 1 } else { dt };
+    let map_size = face.light_w * face.light_h;
+    let cell = cy * face.light_w + cx;
+
+    let mut total = 0.0f32;
+    let mut m: usize = 0;
+    while m < 4 {
+        let st = face.styles[m];
+        if st == 255 {
+            break;
+        }
+        let base = (face.lightofs as usize) + m * map_size;
+        if base + cell < bsp.lighting.len() {
+            let st_val = if (st as usize) < MAX_LIGHTSTYLES {
+                (styles.values[st as usize] as f32) / 256.0
+            } else {
+                1.0
+            };
+            total = total + (bsp.lighting[base + cell] as f32) * st_val;
+        }
+        m = m + 1;
+    }
+    Some(total)
+}
+
+fn recursive_light_point(
+    bsp: &BspModel,
+    styles: &LightStyleTable,
+    node_id: i32,
+    start: [f32; 3],
+    end: [f32; 3],
+    depth: usize,
+) -> Option<f32> {
+    if node_id < 0 || depth > 64 {
+        return None;
+    }
+    let ni = node_id as usize;
+    if ni >= bsp.nodes.len() {
+        return None;
+    }
+    let node = &bsp.nodes[ni];
+    if node.planenum >= bsp.planes.len() {
+        return None;
+    }
+    let plane = &bsp.planes[node.planenum];
+    let front = plane.dot_point(start);
+    let back = plane.dot_point(end);
+    let side: usize = if front < 0.0 { 1 } else { 0 };
+    if (back < 0.0) == (front < 0.0) {
+        return recursive_light_point(bsp, styles, node.children[side] as i32, start, end, depth + 1);
+    }
+
+    let denom = front - back;
+    let frac = if denom.abs() > 0.00001 {
+        clamp_f32(front / denom, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mid = [
+        start[0] + (end[0] - start[0]) * frac,
+        start[1] + (end[1] - start[1]) * frac,
+        start[2] + (end[2] - start[2]) * frac,
+    ];
+
+    if let Some(hit_val) =
+        recursive_light_point(bsp, styles, node.children[side] as i32, start, mid, depth + 1)
+    {
+        return Some(hit_val);
+    }
+
+    let mut f: usize = 0;
+    while f < node.numfaces {
+        let fidx = node.firstface + f;
+        if fidx < bsp.faces.len() {
+            if let Some(v) = eval_face_lightmap_at(bsp, &bsp.faces[fidx], styles, mid) {
+                return Some(v);
+            }
+        }
+        f = f + 1;
+    }
+
+    recursive_light_point(bsp, styles, node.children[1 - side] as i32, mid, end, depth + 1)
+}
+
+// Authentic WinQuake R_LightPoint (r_light.c): samples BSP floor lightmap + dynamic lights
+// beneath an entity origin to drive Gouraud ambient shading in [0.15..1.0].
+pub fn sample_light_point(
+    bsp: &BspModel,
+    styles: &LightStyleTable,
+    dlights: &[DLight],
+    origin: [f32; 3],
+) -> f32 {
+    if bsp.lighting.is_empty() {
+        return 0.75;
+    }
+    let end = [origin[0], origin[1], origin[2] - 2048.0];
+    let mut intensity_opt = if !bsp.nodes.is_empty() && !bsp.submodels.is_empty() {
+        recursive_light_point(bsp, styles, bsp.submodels[0].headnode[0], origin, end, 0)
+    } else {
+        None
+    };
+
+    // Fallback for BSPs whose faces are attached on leaf marksurfaces rather than node faces.
+    if intensity_opt.is_none() && !bsp.leafs.is_empty() {
+        let leaf_idx = bsp.point_in_leaf(origin);
+        if leaf_idx < bsp.leafs.len() {
+            let leaf = &bsp.leafs[leaf_idx];
+            let mut best_dz = 2049.0f32;
+            let mut m: usize = 0;
+            while m < leaf.nummarksurfaces {
+                let ms = leaf.firstmarksurface + m;
+                if ms < bsp.marksurfaces.len() {
+                    let fidx = bsp.marksurfaces[ms] as usize;
+                    if fidx < bsp.faces.len() {
+                        let face = &bsp.faces[fidx];
+                        if face.planenum < bsp.planes.len() {
+                            let pl = &bsp.planes[face.planenum];
+                            let nz = if face.side != 0 { -pl.normal[2] } else { pl.normal[2] };
+                            if nz > 0.1 {
+                                let d0 = pl.dot_point(origin);
+                                let d1 = pl.dot_point(end);
+                                if (d0 >= 0.0 && d1 <= 0.0) || (d0 <= 0.0 && d1 >= 0.0) {
+                                    let den = d0 - d1;
+                                    if den.abs() > 0.0001 {
+                                        let frac = clamp_f32(d0 / den, 0.0, 1.0);
+                                        let dz = frac * 2048.0;
+                                        if dz < best_dz {
+                                            let hit = [origin[0], origin[1], origin[2] - dz];
+                                            if let Some(val) = eval_face_lightmap_at(bsp, face, styles, hit) {
+                                                best_dz = dz;
+                                                intensity_opt = Some(val);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                m = m + 1;
+            }
+        }
+    }
+
+    let mut intensity = match intensity_opt {
+        Some(v) => v,
+        None => 140.0,
+    };
+
+    let mut di: usize = 0;
+    while di < dlights.len() {
+        let dl = &dlights[di];
+        if dl.radius > 0.0 {
+            let dx = origin[0] - dl.origin[0];
+            let dy = origin[1] - dl.origin[1];
+            let dz = origin[2] - dl.origin[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist < dl.radius {
+                intensity = intensity + (dl.radius - dist) * 0.6;
+            }
+        }
+        di = di + 1;
+    }
+
+    clamp_f32(intensity / 255.0, 0.15, 1.0)
+}
+
+fn draw_beam_segment(
+    video: &mut Video,
+    cam: &CameraView,
+    a_world: [f32; 3],
+    b_world: [f32; 3],
+    color: u8,
+) {
+    let mut ca = cam.world_to_cam(a_world);
+    let mut cb = cam.world_to_cam(b_world);
+    if ca[2] < NEAR_CLIP_Z && cb[2] < NEAR_CLIP_Z {
+        return;
+    }
+    if ca[2] < NEAR_CLIP_Z {
+        let t = (NEAR_CLIP_Z - ca[2]) / (cb[2] - ca[2]);
+        ca = [
+            ca[0] + (cb[0] - ca[0]) * t,
+            ca[1] + (cb[1] - ca[1]) * t,
+            NEAR_CLIP_Z,
+        ];
+    } else if cb[2] < NEAR_CLIP_Z {
+        let t = (NEAR_CLIP_Z - cb[2]) / (ca[2] - cb[2]);
+        cb = [
+            cb[0] + (ca[0] - cb[0]) * t,
+            cb[1] + (ca[1] - cb[1]) * t,
+            NEAR_CLIP_Z,
+        ];
+    }
+
+    let iz0 = 1.0 / ca[2];
+    let iz1 = 1.0 / cb[2];
+    let x0 = cam.cx + ca[0] * iz0 * cam.proj_x;
+    let y0 = cam.cy - ca[1] * iz0 * cam.proj_y;
+    let x1 = cam.cx + cb[0] * iz1 * cam.proj_x;
+    let y1 = cam.cy - cb[1] * iz1 * cam.proj_y;
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps_f = dx.abs().max(dy.abs());
+    let steps = if steps_f < 1.0 { 1 } else if steps_f > 2048.0 { 2048 } else { steps_f as i32 };
+    let inv_s = 1.0 / (steps as f32);
+    let w = video.width as i32;
+    let h = cam.view_h as i32;
+
+    let mut s: i32 = 0;
+    while s <= steps {
+        let t = (s as f32) * inv_s;
+        let px = (x0 + dx * t) as i32;
+        let py = (y0 + dy * t) as i32;
+        let iz = iz0 + (iz1 - iz0) * t;
+        let mut oy: i32 = 0;
+        while oy < 2 {
+            let cy = py + oy;
+            if cy >= 0 && cy < h {
+                let row_ofs = (cy as usize) * video.width;
+                let mut ox: i32 = 0;
+                while ox < 2 {
+                    let cx = px + ox;
+                    if cx >= 0 && cx < w {
+                        let idx = row_ofs + (cx as usize);
+                        if iz > video.zbuf[idx] {
+                            video.zbuf[idx] = iz;
+                            video.frame[idx] = if ox == 0 && oy == 0 { 254 } else { color };
+                        }
+                    }
+                    ox = ox + 1;
+                }
+            }
+            oy = oy + 1;
+        }
+        s = s + 1;
+    }
+}
+
+pub fn render_beams(
+    video: &mut Video,
+    cam: &CameraView,
+    beams: &[Beam],
+    stats: &mut RenderStats,
+) {
+    let segs: usize = 8;
+    let phase = (cam.time * 40.0) as i32;
+    let mut bi: usize = 0;
+    while bi < beams.len() {
+        let bm = &beams[bi];
+        let mut prev = bm.start;
+        let mut k: usize = 1;
+        while k <= segs {
+            let t = (k as f32) / (segs as f32);
+            let mut next = [
+                bm.start[0] + (bm.end[0] - bm.start[0]) * t,
+                bm.start[1] + (bm.end[1] - bm.start[1]) * t,
+                bm.start[2] + (bm.end[2] - bm.start[2]) * t,
+            ];
+            if k < segs {
+                let jx = TURB_SIN[(((k as i32) * 37 + phase) as usize) & 255] * 0.5;
+                let jz = TURB_SIN[(((k as i32) * 73 + phase + 64) as usize) & 255] * 0.5;
+                next[0] = next[0] + jx;
+                next[2] = next[2] + jz;
+            }
+            draw_beam_segment(video, cam, prev, next, bm.color);
+            prev = next;
+            k = k + 1;
+        }
+        stats.particles_drawn = stats.particles_drawn + 1;
+        bi = bi + 1;
+    }
+}

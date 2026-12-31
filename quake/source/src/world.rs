@@ -14,12 +14,13 @@ use crate::physics::{
 use crate::progs::{
     BuiltinEffects, ProgsVm, EV_AMMO_CELLS, EV_AMMO_NAILS, EV_AMMO_ROCKETS, EV_AMMO_SHELLS,
     EV_ANGLES, EV_ARMORVALUE, EV_BUTTON0, EV_BUTTON2, EV_CLASSNAME, EV_CURRENTAMMO, EV_EFFECTS,
-    EV_FLAGS, EV_FRAME, EV_FRAGS, EV_HEALTH, EV_IMPULSE, EV_ITEMS, EV_MAXS, EV_MAX_HEALTH,
-    EV_MINS, EV_MODEL, EV_MODELINDEX, EV_MOVETYPE, EV_ORIGIN, EV_SKIN, EV_SOLID, EV_TAKEDAMAGE,
-    EV_VIEW_OFS, EV_V_ANGLE, EV_WEAPON, EV_WEAPONFRAME, EV_WEAPONMODEL, GL_CLIENTCONNECT,
-    GL_FRAMETIME, GL_KILLED_MONSTERS, GL_MAPNAME, GL_PLAYERPOSTTHINK, GL_PLAYERPRETHINK,
-    GL_PUTCLIENTINSERVER, GL_SELF, GL_STARTFRAME, GL_TIME, GL_TOTAL_MONSTERS, GL_TOTAL_SECRETS,
-    GL_FOUND_SECRETS,
+    EV_FIXANGLE, EV_FLAGS, EV_FRAME, EV_FRAGS, EV_HEALTH, EV_IMPULSE, EV_ITEMS, EV_MAXS,
+    EV_MAX_HEALTH, EV_MINS, EV_MODEL, EV_MODELINDEX, EV_MOVETYPE, EV_ORIGIN, EV_PUNCHANGLE,
+    EV_SKIN, EV_SOLID, EV_TAKEDAMAGE, EV_VELOCITY, EV_VIEW_OFS, EV_V_ANGLE, EV_WEAPON,
+    EV_WEAPONFRAME, EV_WEAPONMODEL, GL_CLIENTCONNECT, GL_FOUND_SECRETS, GL_FRAMETIME,
+    GL_KILLED_MONSTERS, GL_MAPNAME, GL_PARM1, GL_PLAYERPOSTTHINK, GL_PLAYERPRETHINK,
+    GL_PUTCLIENTINSERVER, GL_SELF, GL_SETCHANGEPARMS, GL_SETNEWPARMS, GL_STARTFRAME, GL_TIME,
+    GL_TOTAL_MONSTERS, GL_TOTAL_SECRETS,
 };
 use crate::protocol::{
     read_baseline, ClientEntity, DemoPlayer, EntityBaseline, MsgReader, DEFAULT_VIEWHEIGHT,
@@ -43,8 +44,9 @@ use crate::protocol::{
 };
 use crate::qmath::{clamp_f32, clamp_i32, format_i32, vec3_add, vec3_ma};
 use crate::render::{
-    render_bsp_submodel, render_bsp_world_with_scratch, render_mdl_entity, render_particles,
-    render_spr_entity, CameraView, DLight, LightStyleTable, Particle, RenderStats, MAX_LIGHTSTYLES,
+    render_beams, render_bsp_submodel, render_bsp_world_with_scratch, render_mdl_entity,
+    render_particles, render_spr_entity, sample_light_point, Beam, CameraView, DLight,
+    LightStyleTable, Particle, RenderStats, MAX_LIGHTSTYLES,
 };
 use crate::spr::SprModel;
 use crate::video::{PaletteShift, Video, BASE_H, BASE_W};
@@ -189,6 +191,10 @@ pub struct QuakeWorld {
     pub last_render_stats: RenderStats,
     pub drawn_faces_scratch: Vec<u8>,
     pub frame_dlights: Vec<DLight>,
+    pub beams: Vec<Beam>,
+    pub saved_parms: [f32; 16],
+    pub has_saved_parms: bool,
+    pub draw_viewmodel: bool,
 }
 
 impl QuakeWorld {
@@ -246,6 +252,10 @@ impl QuakeWorld {
             last_render_stats: RenderStats::zero(),
             drawn_faces_scratch: Vec::new(),
             frame_dlights: Vec::new(),
+            beams: Vec::new(),
+            saved_parms: [0.0; 16],
+            has_saved_parms: false,
+            draw_viewmodel: true,
         }
     }
 
@@ -258,6 +268,7 @@ impl QuakeWorld {
         self.dlights.clear();
         self.frame_dlights.clear();
         self.particles.clear();
+        self.beams.clear();
         self.static_entities.clear();
         let mut i: usize = 0;
         while i < self.entities.len() {
@@ -363,6 +374,30 @@ impl QuakeWorld {
 
         // Initialize player edict (edict #1) at info_player_start if present.
         self.setup_local_player();
+
+        // Populate parm1..parm16 (carried across changelevel or fresh via SetNewParms).
+        if self.has_saved_parms {
+            let mut pi: usize = 0;
+            while pi < 16 {
+                self.fx.spawn_parms[pi] = self.saved_parms[pi];
+                self.vm.set_global_f32(GL_PARM1 + pi, self.saved_parms[pi]);
+                pi = pi + 1;
+            }
+            self.has_saved_parms = false;
+        } else {
+            let newp_fn = self.vm.get_global_i32(GL_SETNEWPARMS) as usize;
+            if newp_fn > 0 {
+                self.vm.set_global_i32(GL_SELF, 1);
+                let _ = self
+                    .vm
+                    .execute_program_with_bsp(newp_fn, &mut self.fx, self.world_bsp.as_ref());
+            }
+            let mut pi: usize = 0;
+            while pi < 16 {
+                self.fx.spawn_parms[pi] = self.vm.get_global_f32(GL_PARM1 + pi);
+                pi = pi + 1;
+            }
+        }
 
         // Run ClientConnect and PutClientInServer if present in progs.dat.
         let cc_fn = self.vm.get_global_i32(GL_CLIENTCONNECT) as usize;
@@ -537,7 +572,13 @@ impl QuakeWorld {
         }
         self.fx.static_entities.clear();
 
-        self.fx.msg_buf.clear();
+        // Feed QuakeC WriteByte/WriteCoord/WriteShort messages (explosions, beams,
+        // gunshots, intermission, secrets, monster kills) directly into the local client parser.
+        if !self.fx.msg_buf.is_empty() {
+            let msg = self.fx.msg_buf.clone();
+            self.fx.msg_buf.clear();
+            self.parse_server_message(&msg, pak, con);
+        }
     }
 
     fn has_sound(&self, name: &str) -> bool {
@@ -647,6 +688,20 @@ impl QuakeWorld {
         self.update_client_effects(step_dt);
 
         if let Some(next_map) = self.fx.changelevel.take() {
+            // Save player carry-over parms (SetChangeParms) across map transition.
+            let chg_fn = self.vm.get_global_i32(GL_SETCHANGEPARMS) as usize;
+            if chg_fn > 0 {
+                self.vm.set_global_i32(GL_SELF, 1);
+                let _ = self
+                    .vm
+                    .execute_program_with_bsp(chg_fn, &mut self.fx, self.world_bsp.as_ref());
+            }
+            let mut pi: usize = 0;
+            while pi < 16 {
+                self.saved_parms[pi] = self.vm.get_global_f32(GL_PARM1 + pi);
+                pi = pi + 1;
+            }
+            self.has_saved_parms = true;
             let _ = self.spawn_server(&next_map, pak, cvars, con);
         }
     }
@@ -666,6 +721,10 @@ impl QuakeWorld {
                 ce.effects = self.vm.edicts[e].get_f32(EV_EFFECTS) as u8;
                 ce.origin = self.vm.edicts[e].get_vec3(EV_ORIGIN);
                 ce.angles = self.vm.edicts[e].get_vec3(EV_ANGLES);
+                ce.msg_origins[0] = ce.origin;
+                ce.msg_origins[1] = ce.origin;
+                ce.msg_angles[0] = ce.angles;
+                ce.msg_angles[1] = ce.angles;
                 ce.msgtime = self.cl_time;
             }
             e = e + 1;
@@ -675,7 +734,14 @@ impl QuakeWorld {
             e = e + 1;
         }
 
-        // Sync player HUD stats from edict #1.
+        // Sync player HUD stats, punchangle, ground state, and teleport fixangle from edict #1.
+        let fix_ang = self.vm.edicts[1].get_f32(EV_FIXANGLE) != 0.0;
+        let forced_ang = self.vm.edicts[1].get_vec3(EV_ANGLES);
+        if fix_ang {
+            self.viewangles = forced_ang;
+            self.vm.edicts[1].set_f32(EV_FIXANGLE, 0.0);
+        }
+
         let p = &self.vm.edicts[1];
         self.stats[STAT_HEALTH] = p.get_f32(EV_HEALTH) as i32;
         self.stats[STAT_FRAGS] = p.get_f32(EV_FRAGS) as i32;
@@ -692,6 +758,8 @@ impl QuakeWorld {
         self.stats[STAT_SECRETS] = self.vm.get_global_f32(GL_FOUND_SECRETS) as i32;
         self.stats[STAT_MONSTERS] = self.vm.get_global_f32(GL_KILLED_MONSTERS) as i32;
         self.items = p.get_f32(EV_ITEMS) as u32;
+        self.onground = ((p.get_f32(EV_FLAGS) as i32) & 512) != 0;
+        self.punchangle = p.get_vec3(EV_PUNCHANGLE);
         self.viewheight = p.get_vec3(EV_VIEW_OFS)[2];
         if self.viewheight <= 0.0 {
             self.viewheight = DEFAULT_VIEWHEIGHT as f32;
@@ -740,6 +808,20 @@ impl QuakeWorld {
                     self.dlights.swap(i, last);
                 }
                 let _ = self.dlights.pop();
+            } else {
+                i = i + 1;
+            }
+        }
+
+        // Expire lightning beams.
+        i = 0;
+        while i < self.beams.len() {
+            if self.cl_time >= self.beams[i].die {
+                let last = self.beams.len() - 1;
+                if i < last {
+                    self.beams.swap(i, last);
+                }
+                let _ = self.beams.pop();
             } else {
                 i = i + 1;
             }
@@ -1257,9 +1339,33 @@ impl QuakeWorld {
     fn parse_temp_entity(&mut self, r: &mut MsgReader) {
         let te = r.read_byte() as u8;
         if te == TE_LIGHTNING1 || te == TE_LIGHTNING2 || te == TE_LIGHTNING3 || te == TE_BEAM {
-            let _ent = r.read_short();
-            let _start = [r.read_coord(), r.read_coord(), r.read_coord()];
-            let _end = [r.read_coord(), r.read_coord(), r.read_coord()];
+            let ent = r.read_short();
+            let start = [r.read_coord(), r.read_coord(), r.read_coord()];
+            let end = [r.read_coord(), r.read_coord(), r.read_coord()];
+            let color = if te == TE_BEAM { 232 } else { 244 };
+            let die = self.cl_time + 0.2;
+            let mut updated = false;
+            let mut i: usize = 0;
+            while i < self.beams.len() {
+                if self.beams[i].ent_idx == ent {
+                    self.beams[i].start = start;
+                    self.beams[i].end = end;
+                    self.beams[i].die = die;
+                    self.beams[i].color = color;
+                    updated = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            if !updated && self.beams.len() < 32 {
+                self.beams.push(Beam {
+                    ent_idx: ent,
+                    start: start,
+                    end: end,
+                    die: die,
+                    color: color,
+                });
+            }
             return;
         }
         let pos = [r.read_coord(), r.read_coord(), r.read_coord()];
@@ -1294,12 +1400,22 @@ impl QuakeWorld {
     }
 
     pub fn camera_origin(&self) -> [f32; 3] {
-        if self.viewentity < self.entities.len() {
+        let mut base = if self.viewentity < self.entities.len() {
             let o = self.entities[self.viewentity].origin;
             [o[0], o[1], o[2] + self.viewheight]
         } else {
             [0.0, 0.0, self.viewheight]
+        };
+        // Authentic subtle vertical view bob while walking on ground (V_CalcBob).
+        if self.server_active && self.onground && self.vm.edicts.len() > 1 {
+            let vel = self.vm.edicts[1].get_vec3(EV_VELOCITY);
+            let hspeed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+            if hspeed > 20.0 {
+                let bob = clamp_f32(hspeed / 320.0, 0.0, 1.0) * (self.cl_time * 10.5).sin() * 2.5;
+                base[2] = base[2] + bob;
+            }
         }
+        base
     }
 
     pub fn render_scene(&mut self, video: &mut Video, gfx: &mut GfxCache, fov: f32, fullbright: bool) {
@@ -1382,7 +1498,7 @@ impl QuakeWorld {
                 &mut stats,
             );
 
-            // Render static entities.
+            // Render static entities using live R_LightPoint ambient sampling.
             let mut si: usize = 0;
             while si < self.static_entities.len() {
                 let st = &self.static_entities[si];
@@ -1390,6 +1506,12 @@ impl QuakeWorld {
                 if midx > 0 && midx < self.models.models.len() {
                     match &self.models.models[midx] {
                         CachedModel::MDL(mdl) => {
+                            let amb = sample_light_point(
+                                bsp,
+                                &self.lightstyles,
+                                &self.frame_dlights,
+                                st.origin,
+                            );
                             render_mdl_entity(
                                 video,
                                 &cam,
@@ -1398,7 +1520,7 @@ impl QuakeWorld {
                                 st.angles,
                                 st.frame as usize,
                                 st.skin as usize,
-                                0.65,
+                                amb,
                                 &mut stats,
                             );
                         }
@@ -1423,7 +1545,7 @@ impl QuakeWorld {
                 si = si + 1;
             }
 
-            // Render active dynamic entities (skipping viewentity itself).
+            // Render active dynamic entities (skipping viewentity itself) using R_LightPoint.
             let mut ei: usize = 1;
             while ei < self.entities.len() {
                 let ce = &self.entities[ei];
@@ -1432,6 +1554,12 @@ impl QuakeWorld {
                     if midx > 0 && midx < self.models.models.len() {
                         match &self.models.models[midx] {
                             CachedModel::MDL(mdl) => {
+                                let amb = sample_light_point(
+                                    bsp,
+                                    &self.lightstyles,
+                                    &self.frame_dlights,
+                                    ce.origin,
+                                );
                                 render_mdl_entity(
                                     video,
                                     &cam,
@@ -1440,7 +1568,7 @@ impl QuakeWorld {
                                     ce.angles,
                                     ce.frame as usize,
                                     ce.skin as usize,
-                                    0.7,
+                                    amb,
                                     &mut stats,
                                 );
                             }
@@ -1466,25 +1594,35 @@ impl QuakeWorld {
                 ei = ei + 1;
             }
 
-            // Render viewmodel weapon if precached.
-            let widx = self.stats[STAT_WEAPON] as usize;
-            if widx > 0 && widx < self.models.models.len() {
-                if let CachedModel::MDL(mdl) = &self.models.models[widx] {
-                    let wframe = self.stats[STAT_WEAPONFRAME] as usize;
-                    render_mdl_entity(
-                        video,
-                        &cam,
-                        mdl,
-                        cam_org,
-                        cam_ang,
-                        wframe,
-                        0,
-                        0.8,
-                        &mut stats,
-                    );
+            // Render viewmodel weapon if enabled and precached.
+            if self.draw_viewmodel {
+                let widx = self.stats[STAT_WEAPON] as usize;
+                if widx > 0 && widx < self.models.models.len() {
+                    if let CachedModel::MDL(mdl) = &self.models.models[widx] {
+                        let wframe = self.stats[STAT_WEAPONFRAME] as usize;
+                        let amb = sample_light_point(
+                            bsp,
+                            &self.lightstyles,
+                            &self.frame_dlights,
+                            cam_org,
+                        )
+                        .max(0.35);
+                        render_mdl_entity(
+                            video,
+                            &cam,
+                            mdl,
+                            cam_org,
+                            cam_ang,
+                            wframe,
+                            0,
+                            amb,
+                            &mut stats,
+                        );
+                    }
                 }
             }
 
+            render_beams(video, &cam, &self.beams, &mut stats);
             render_particles(video, &cam, &self.particles, &mut stats);
         }
 

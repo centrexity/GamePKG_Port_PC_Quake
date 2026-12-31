@@ -412,6 +412,9 @@ pub fn game_main() {
             let _ = crate::gamepkg::cursor_locked(cursor_captured);
         }
 
+        if now_ns > next_tick_ns.saturating_add(NS_PER_SEC / 4) {
+            next_tick_ns = now_ns;
+        }
         if now_ns >= next_tick_ns {
             engine.step_engine_frame(1.0 / (HOST_HZ as f32));
             tick = tick.wrapping_add(1);

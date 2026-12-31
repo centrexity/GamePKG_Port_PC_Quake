@@ -76,20 +76,22 @@ Supported GamePKG launch options (CLI or `gamepkg configure-graphics` / GUI):
 ## Verification Status
 
 - **Automated verification (passing):**
-  - `cargo test --release --manifest-path dev/Cargo.toml`: **25 passed, 0 failed**
+  - `cargo test --release --manifest-path dev/Cargo.toml`: **31 passed, 0 failed**
     covering PAK/WAD2/LMP/palette/colormap/console/cvar, BSP v29 PVS/lightmaps/sky/water
-    and `+0..+9` 5 Hz animated textures, MDL v6 + SPR v1 + Z-buffered particles,
-    QuakeC `progs.dat` v6 bytecode VM & builtins (`PF_setmodel("*N")` submodel bounds,
-    zero-alloc string ops, `SPAWNFLAG_NOT_*` filtering, live `droptofloor`),
-    BSP world & `SOLID_BSP` submodel clipnode collision & `sv_phys` (`MOVETYPE_PUSH` `ltime`),
-    Protocol v15 codec & deterministic `.dem` playback (`CL_RelinkEntities` smooth origin +
-    shortest-angle interpolation, 100-unit teleport snap, `EF_*` dlights),
-    keyboard/rebinding/mouse-look/gamepad input, menus, atomic `SAVEGAME_VERSION = 5`
-    scoped saves, WAV parsing + 3D panning + bit-exact SIMD vs scalar 48 kHz mixing,
-    UDP loopback handshake/datagrams + offline `Denied` fallback, end-to-end
-    `QuakeEngine` execution on synthetic fixtures, and 1x/2x/4x frame-time benchmarks
-    (`~0.51 ms` at `320x200`, `~1.93 ms` at `640x400`, `~7.32 ms` at `1280x800`, and
-    `~10 us` per 16.67 ms 48 kHz 4-channel SIMD audio chunk).
+    and `+0..+9` 5 Hz animated textures, MDL v6 + SPR v1 + `R_LightPoint` floor lighting +
+    Z-buffered particles & 3D lightning beams, QuakeC `progs.dat` v6 bytecode VM & builtins
+    (`PF_setmodel("*N")` submodel bounds, zero-alloc string ops, `SPAWNFLAG_NOT_*` filtering,
+    live `droptofloor`, `SV_CheckBottom`, `SV_movestep`, `SV_MoveToGoal`, PVS `PF_checkclient`,
+    auto-aim `PF_aim`, `Write*` temp-entity dispatch, and `changelevel` `parm1..16` carry-over),
+    BSP world & `SOLID_BSP` submodel clipnode collision & `sv_phys` (`MOVETYPE_PUSH` `ltime`,
+    rider carrying, and `EV_BLOCKED` revert), Protocol v15 codec & deterministic `.dem`
+    playback (`CL_RelinkEntities` smooth origin + shortest-angle interpolation, 100-unit
+    teleport snap, `EF_*` dlights), keyboard/rebinding/mouse-look/gamepad input, menus,
+    atomic `SAVEGAME_VERSION = 5` scoped saves, WAV parsing + 3D panning + bit-exact SIMD
+    vs scalar 48 kHz mixing, UDP loopback handshake/datagrams + offline `Denied` fallback,
+    end-to-end `QuakeEngine` execution on synthetic fixtures, and 1x/2x/4x frame-time benchmarks
+    (`~0.50 ms` at `320x200`, `~1.95 ms` at `640x400`, `~7.97 ms` at `1280x800`, and
+    `~11 us` per 16.67 ms 48 kHz 4-channel SIMD audio chunk).
   - Real GamePKG 0.5.x CLI pipeline: `gamepkg pack`, `gamepkg verify` (strict
     AST & portability scanner), `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized`
     (object-import symbol audit + native linking) all pass cleanly.

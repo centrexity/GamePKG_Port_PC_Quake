@@ -12,8 +12,15 @@ use crate::input::{
 };
 use crate::menu::{MenuAction, MenuState};
 use crate::pak::PakFilesystem;
-use crate::progs::{EV_FLAGS, EV_HEALTH, EV_MOVETYPE};
-use crate::physics::{MOVETYPE_NOCLIP, MOVETYPE_WALK};
+use crate::physics::{FL_NOTARGET, MOVETYPE_FLY, MOVETYPE_NOCLIP, MOVETYPE_WALK};
+use crate::progs::{
+    EV_AMMO_CELLS, EV_AMMO_NAILS, EV_AMMO_ROCKETS, EV_AMMO_SHELLS, EV_ARMORVALUE, EV_FLAGS,
+    EV_HEALTH, EV_ITEMS, EV_MOVETYPE, GL_PARM1, GL_SELF, GL_SETCHANGEPARMS,
+};
+use crate::protocol::{
+    IT_GRENADE_LAUNCHER, IT_LIGHTNING, IT_NAILGUN, IT_ROCKET_LAUNCHER, IT_SHOTGUN,
+    IT_SUPER_NAILGUN, IT_SUPER_SHOTGUN,
+};
 use crate::qmath::{angle_vectors, ascii_eq_ignore_case, format_i32, parse_f32_simple};
 use crate::qnet::QNetSession;
 use crate::savegame::{load_from_slot, save_to_slot, scan_save_slots};
@@ -398,10 +405,37 @@ impl QuakeEngine {
                 scan_save_slots(&mut self.menu);
                 self.menu.toggle();
             }
-            CmdAction::MAP | CmdAction::CHANGELEVEL => {
+            CmdAction::MAP => {
                 if toks.len() >= 2 {
                     self.console.active = false;
                     self.menu.page = crate::menu::MenuPage::NONE;
+                    self.world.has_saved_parms = false;
+                    let _ = self
+                        .world
+                        .spawn_server(&toks[1], &self.pak, &self.cvars, &mut self.console);
+                }
+            }
+            CmdAction::CHANGELEVEL => {
+                if toks.len() >= 2 {
+                    self.console.active = false;
+                    self.menu.page = crate::menu::MenuPage::NONE;
+                    if self.world.server_active {
+                        let chg_fn = self.world.vm.get_global_i32(GL_SETCHANGEPARMS) as usize;
+                        if chg_fn > 0 {
+                            self.world.vm.set_global_i32(GL_SELF, 1);
+                            let _ = self.world.vm.execute_program_with_bsp(
+                                chg_fn,
+                                &mut self.world.fx,
+                                self.world.world_bsp.as_ref(),
+                            );
+                        }
+                        let mut pi: usize = 0;
+                        while pi < 16 {
+                            self.world.saved_parms[pi] = self.world.vm.get_global_f32(GL_PARM1 + pi);
+                            pi = pi + 1;
+                        }
+                        self.world.has_saved_parms = true;
+                    }
                     let _ = self
                         .world
                         .spawn_server(&toks[1], &self.pak, &self.cvars, &mut self.console);
@@ -525,11 +559,65 @@ impl QuakeEngine {
                 }
             }
             _ => {
-                if ascii_eq_ignore_case(name, "give") && toks.len() >= 3 && self.world.server_active {
-                    if ascii_eq_ignore_case(&toks[1], "h") {
-                        let hp = parse_f32_simple(&toks[2]);
-                        self.world.vm.edicts[1].set_f32(EV_HEALTH, hp);
+                if ascii_eq_ignore_case(name, "notarget") && self.world.server_active {
+                    let fl = (self.world.vm.edicts[1].get_f32(EV_FLAGS) as i32) ^ FL_NOTARGET;
+                    self.world.vm.edicts[1].set_f32(EV_FLAGS, fl as f32);
+                    self.console.println(
+                        if (fl & FL_NOTARGET) != 0 { "notarget ON" } else { "notarget OFF" },
+                        self.time,
+                    );
+                    return;
+                }
+                if ascii_eq_ignore_case(name, "fly") && self.world.server_active {
+                    let mt = self.world.vm.edicts[1].get_f32(EV_MOVETYPE) as i32;
+                    let next = if mt == MOVETYPE_FLY {
+                        MOVETYPE_WALK
+                    } else {
+                        MOVETYPE_FLY
+                    };
+                    self.world.vm.edicts[1].set_f32(EV_MOVETYPE, next as f32);
+                    self.console.println(
+                        if next == MOVETYPE_FLY { "flymode ON" } else { "flymode OFF" },
+                        self.time,
+                    );
+                    return;
+                }
+                if ascii_eq_ignore_case(name, "give") && toks.len() >= 2 && self.world.server_active {
+                    let val = if toks.len() >= 3 {
+                        parse_f32_simple(&toks[2])
+                    } else {
+                        100.0
+                    };
+                    let item = toks[1].as_str();
+                    let mut items = self.world.vm.edicts[1].get_f32(EV_ITEMS) as u32;
+                    if ascii_eq_ignore_case(item, "h") {
+                        self.world.vm.edicts[1].set_f32(EV_HEALTH, val);
+                    } else if ascii_eq_ignore_case(item, "a") {
+                        self.world.vm.edicts[1].set_f32(EV_ARMORVALUE, val);
+                    } else if ascii_eq_ignore_case(item, "s") {
+                        self.world.vm.edicts[1].set_f32(EV_AMMO_SHELLS, val);
+                    } else if ascii_eq_ignore_case(item, "n") {
+                        self.world.vm.edicts[1].set_f32(EV_AMMO_NAILS, val);
+                    } else if ascii_eq_ignore_case(item, "r") {
+                        self.world.vm.edicts[1].set_f32(EV_AMMO_ROCKETS, val);
+                    } else if ascii_eq_ignore_case(item, "c") {
+                        self.world.vm.edicts[1].set_f32(EV_AMMO_CELLS, val);
+                    } else if item == "2" {
+                        items = items | IT_SHOTGUN;
+                    } else if item == "3" {
+                        items = items | IT_SUPER_SHOTGUN;
+                    } else if item == "4" {
+                        items = items | IT_NAILGUN;
+                    } else if item == "5" {
+                        items = items | IT_SUPER_NAILGUN;
+                    } else if item == "6" {
+                        items = items | IT_GRENADE_LAUNCHER;
+                    } else if item == "7" {
+                        items = items | IT_ROCKET_LAUNCHER;
+                    } else if item == "8" {
+                        items = items | IT_LIGHTNING;
                     }
+                    self.world.vm.edicts[1].set_f32(EV_ITEMS, items as f32);
                     return;
                 }
                 if self.cvars.find_index(name).is_some() {
@@ -649,6 +737,7 @@ impl QuakeEngine {
         if self.world.client_active && self.world.world_bsp.is_some() {
             let fov = self.cvars.get_value("fov");
             let fullbright = self.cvars.get_value("r_fullbright") != 0.0;
+            self.world.draw_viewmodel = self.cvars.get_value("r_drawviewmodel") != 0.0;
             self.world.render_scene(
                 &mut self.video,
                 &mut self.gfx,
