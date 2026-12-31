@@ -158,10 +158,11 @@ Rationale:
   - Synthetic `progs.dat` bytecode & builtin execution tests, hull trace tests,
     and synthetic `.dem` playback determinism tests in `dev/`.
   - Verified: 12 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
-- [ ] **Milestone 4 — Full Input (Mouse-Look, Keyboard, Gamepad) + Menus + Gameplay + Scoped Saves**
-  - `input.rs`, Quake menu system, key rebinding, mouse-look, gamepad merging,
-    atomic scoped save/load slots via GamePKG save grant (`file_open`/`file_write`/
-    `file_replace`).
+- [x] **Milestone 4 — Full Input (Mouse-Look, Keyboard, Gamepad) + Menus + Gameplay + Scoped Saves**
+  - `input.rs`, `menu.rs`, `savegame.rs`: USB HID -> Quake `K_*` mapping, key rebinding,
+    mouse-look, gamepad merging, interactive menus, and atomic `SAVEGAME_VERSION = 5`
+    scoped save/load slots via GamePKG save grant (`file_open`/`file_write`/`file_sync`/`file_replace`).
+  - Verified: 15 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
 - [ ] **Milestone 5 — 48 kHz SIMD Audio Mixer**
   - `sound.rs`: WAV parser, spatial stereo attenuation, looping sounds, 48 kHz
     stereo PCM16 resampling and SIMD (`simd_f32x8_*`) mixing/clamping, bit-exact

@@ -43,6 +43,15 @@ pub mod protocol {
 pub mod world {
     include!("../../quake/source/src/world.rs");
 }
+pub mod input {
+    include!("../../quake/source/src/input.rs");
+}
+pub mod menu {
+    include!("../../quake/source/src/menu.rs");
+}
+pub mod savegame {
+    include!("../../quake/source/src/savegame.rs");
+}
 pub mod overlay {
     include!("../../quake/source/src/overlay.rs");
 }
@@ -55,4 +64,5 @@ mod dev_tests {
     pub mod milestone1;
     pub mod milestone2;
     pub mod milestone3;
+    pub mod milestone4;
 }
