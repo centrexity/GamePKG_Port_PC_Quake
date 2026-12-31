@@ -152,6 +152,21 @@ pub fn recursive_hull_check(
     trace: &mut BuiltinTraceResult,
     depth: usize,
 ) -> bool {
+    recursive_hull_check_with_root(bsp, hull_num, 0, num, p1f, p2f, p1, p2, trace, depth)
+}
+
+fn recursive_hull_check_with_root(
+    bsp: &BspModel,
+    hull_num: usize,
+    root_head: i32,
+    num: i32,
+    p1f: f32,
+    p2f: f32,
+    p1: [f32; 3],
+    p2: [f32; 3],
+    trace: &mut BuiltinTraceResult,
+    depth: usize,
+) -> bool {
     if depth > 64 {
         return true;
     }
@@ -184,10 +199,10 @@ pub fn recursive_hull_check(
     let t2 = bsp.planes[node_planenum].dot_point(p2);
 
     if t1 >= 0.0 && t2 >= 0.0 {
-        return recursive_hull_check(bsp, hull_num, node_c0, p1f, p2f, p1, p2, trace, depth + 1);
+        return recursive_hull_check_with_root(bsp, hull_num, root_head, node_c0, p1f, p2f, p1, p2, trace, depth + 1);
     }
     if t1 < 0.0 && t2 < 0.0 {
-        return recursive_hull_check(bsp, hull_num, node_c1, p1f, p2f, p1, p2, trace, depth + 1);
+        return recursive_hull_check_with_root(bsp, hull_num, root_head, node_c1, p1f, p2f, p1, p2, trace, depth + 1);
     }
 
     let denom = t1 - t2;
@@ -216,12 +231,12 @@ pub fn recursive_hull_check(
     let first_child = if side == 0 { node_c0 } else { node_c1 };
     let second_child = if side == 0 { node_c1 } else { node_c0 };
 
-    if !recursive_hull_check(bsp, hull_num, first_child, p1f, midf, p1, mid, trace, depth + 1) {
+    if !recursive_hull_check_with_root(bsp, hull_num, root_head, first_child, p1f, midf, p1, mid, trace, depth + 1) {
         return false;
     }
 
     if hull_point_contents(bsp, hull_num, second_child, mid) != CONTENTS_SOLID {
-        return recursive_hull_check(bsp, hull_num, second_child, midf, p2f, mid, p2, trace, depth + 1);
+        return recursive_hull_check_with_root(bsp, hull_num, root_head, second_child, midf, p2f, mid, p2, trace, depth + 1);
     }
 
     if trace.allsolid {
@@ -242,7 +257,7 @@ pub fn recursive_hull_check(
     let mut adj_mid = mid;
     let mut adj_midf = midf;
     let mut back_guard: usize = 0;
-    while hull_point_contents(bsp, hull_num, 0, adj_mid) == CONTENTS_SOLID && back_guard < 32 {
+    while hull_point_contents(bsp, hull_num, root_head, adj_mid) == CONTENTS_SOLID && back_guard < 32 {
         back_frac = back_frac - 0.1;
         if back_frac < 0.0 {
             trace.fraction = adj_midf;
@@ -299,7 +314,7 @@ pub fn trace_world_hull(
     let p1 = vec3_add(start, offset);
     let p2 = vec3_add(end, offset);
 
-    let _ = recursive_hull_check(bsp, hull_num, head, 0.0, 1.0, p1, p2, &mut tr, 0);
+    let _ = recursive_hull_check_with_root(bsp, hull_num, head, head, 0.0, 1.0, p1, p2, &mut tr, 0);
     if tr.fraction == 1.0 {
         tr.endpos = end;
     } else {
@@ -381,6 +396,64 @@ fn trace_swept_aabb(
     Some((frac, normal, dist, false))
 }
 
+pub fn trace_submodel_hull(
+    bsp: &BspModel,
+    sub_idx: usize,
+    ent_origin: [f32; 3],
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+) -> BuiltinTraceResult {
+    let mut tr = BuiltinTraceResult {
+        allsolid: true,
+        startsolid: false,
+        inopen: false,
+        inwater: false,
+        fraction: 1.0,
+        endpos: end,
+        plane_normal: [0.0, 0.0, 1.0],
+        plane_dist: 0.0,
+        ent_idx: 0,
+    };
+    if sub_idx >= bsp.submodels.len() {
+        tr.allsolid = false;
+        tr.inopen = true;
+        return tr;
+    }
+    let hull_num = select_hull_for_box(mins, maxs);
+    let head = bsp.submodels[sub_idx].headnode[hull_num];
+    let hmins = hull_mins_for_index(hull_num);
+    let offset = [
+        ent_origin[0] + (mins[0] - hmins[0]),
+        ent_origin[1] + (mins[1] - hmins[1]),
+        ent_origin[2] + (mins[2] - hmins[2]),
+    ];
+    let p1 = vec3_sub(start, offset);
+    let p2 = vec3_sub(end, offset);
+    let _ = recursive_hull_check_with_root(bsp, hull_num, head, head, 0.0, 1.0, p1, p2, &mut tr, 0);
+    if tr.fraction == 1.0 {
+        tr.endpos = end;
+    } else {
+        tr.endpos = vec3_add(tr.endpos, offset);
+    }
+    tr
+}
+
+fn parse_star_submodel(name: &str) -> Option<usize> {
+    let b = name.as_bytes();
+    if b.len() < 2 || b[0] != b'*' {
+        return None;
+    }
+    let mut v: usize = 0;
+    let mut i: usize = 1;
+    while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+        v = v * 10 + ((b[i] - b'0') as usize);
+        i = i + 1;
+    }
+    if v > 0 { Some(v) } else { None }
+}
+
 pub fn sv_move(
     bsp: &BspModel,
     vm: &ProgsVm,
@@ -414,6 +487,23 @@ pub fn sv_move(
         let eorg = vm.edicts[e].get_vec3(EV_ORIGIN);
         let emins = vm.edicts[e].get_vec3(EV_MINS);
         let emaxs = vm.edicts[e].get_vec3(EV_MAXS);
+
+        // Authentic Quake SV_ClipMoveToEntity: trace real BSP submodel clipnodes for SOLID_BSP.
+        if solid == SOLID_BSP {
+            let mname = vm.string_at(vm.edicts[e].get_i32(crate::progs::EV_MODEL));
+            if let Some(sub_idx) = parse_star_submodel(&mname) {
+                if sub_idx < bsp.submodels.len() {
+                    let subtr = trace_submodel_hull(bsp, sub_idx, eorg, start, mins, maxs, end);
+                    if subtr.startsolid || subtr.fraction < best.fraction {
+                        best = subtr;
+                        best.ent_idx = e as i32;
+                    }
+                    e = e + 1;
+                    continue;
+                }
+            }
+        }
+
         let expand = if move_type == MOVE_MISSILE && solid != SOLID_BSP {
             15.0
         } else {
@@ -486,7 +576,7 @@ pub fn link_edict_bounds(vm: &mut ProgsVm, ent_idx: usize) {
     );
 }
 
-pub fn sv_touch_triggers(vm: &mut ProgsVm, ent_idx: usize, fx: &mut BuiltinEffects) {
+pub fn sv_touch_triggers(bsp: &BspModel, vm: &mut ProgsVm, ent_idx: usize, fx: &mut BuiltinEffects) {
     if ent_idx == 0 || ent_idx >= vm.num_edicts || vm.edicts[ent_idx].free {
         return;
     }
@@ -515,7 +605,7 @@ pub fn sv_touch_triggers(vm: &mut ProgsVm, ent_idx: usize, fx: &mut BuiltinEffec
                 let old_other = vm.get_global_i32(GL_OTHER);
                 vm.set_global_i32(GL_SELF, other as i32);
                 vm.set_global_i32(GL_OTHER, ent_idx as i32);
-                let _ = vm.execute_program(touch_fn, fx);
+                let _ = vm.execute_program_with_bsp(touch_fn, fx, Some(bsp));
                 vm.set_global_i32(GL_SELF, old_self);
                 vm.set_global_i32(GL_OTHER, old_other);
             }
@@ -524,7 +614,7 @@ pub fn sv_touch_triggers(vm: &mut ProgsVm, ent_idx: usize, fx: &mut BuiltinEffec
     }
 }
 
-fn call_impact(vm: &mut ProgsVm, e1: usize, e2: usize, fx: &mut BuiltinEffects) {
+fn call_impact(bsp: &BspModel, vm: &mut ProgsVm, e1: usize, e2: usize, fx: &mut BuiltinEffects) {
     let old_self = vm.get_global_i32(GL_SELF);
     let old_other = vm.get_global_i32(GL_OTHER);
     if e1 < vm.edicts.len() && e2 < vm.edicts.len() {
@@ -532,13 +622,13 @@ fn call_impact(vm: &mut ProgsVm, e1: usize, e2: usize, fx: &mut BuiltinEffects) 
         if t1 > 0 && (vm.edicts[e1].get_f32(EV_SOLID) as i32) != SOLID_NOT {
             vm.set_global_i32(GL_SELF, e1 as i32);
             vm.set_global_i32(GL_OTHER, e2 as i32);
-            let _ = vm.execute_program(t1, fx);
+            let _ = vm.execute_program_with_bsp(t1, fx, Some(bsp));
         }
         let t2 = vm.edicts[e2].get_i32(EV_TOUCH) as usize;
         if t2 > 0 && (vm.edicts[e2].get_f32(EV_SOLID) as i32) != SOLID_NOT {
             vm.set_global_i32(GL_SELF, e2 as i32);
             vm.set_global_i32(GL_OTHER, e1 as i32);
-            let _ = vm.execute_program(t2, fx);
+            let _ = vm.execute_program_with_bsp(t2, fx, Some(bsp));
         }
     }
     vm.set_global_i32(GL_SELF, old_self);
@@ -593,7 +683,7 @@ fn sv_fly_move(
             blocked = blocked | 2;
         }
 
-        call_impact(vm, ent_idx, tr.ent_idx as usize, fx);
+        call_impact(bsp, vm, ent_idx, tr.ent_idx as usize, fx);
         if vm.edicts[ent_idx].free {
             break;
         }
@@ -892,7 +982,13 @@ pub fn sv_client_think(
     vm.edicts[ent_idx].set_vec3(EV_VELOCITY, vel);
 }
 
-fn sv_run_think(vm: &mut ProgsVm, ent_idx: usize, dt: f32, fx: &mut BuiltinEffects) -> bool {
+fn sv_run_think(
+    bsp: &BspModel,
+    vm: &mut ProgsVm,
+    ent_idx: usize,
+    dt: f32,
+    fx: &mut BuiltinEffects,
+) -> bool {
     let thinktime = vm.edicts[ent_idx].get_f32(EV_NEXTTHINK);
     let sv_time = vm.get_global_f32(GL_TIME);
     if thinktime <= 0.0 || thinktime > sv_time + dt {
@@ -904,7 +1000,7 @@ fn sv_run_think(vm: &mut ProgsVm, ent_idx: usize, dt: f32, fx: &mut BuiltinEffec
         vm.set_global_f32(GL_TIME, if thinktime < sv_time { sv_time } else { thinktime });
         vm.set_global_i32(GL_SELF, ent_idx as i32);
         vm.set_global_i32(GL_OTHER, 0);
-        let _ = vm.execute_program(think_fn, fx);
+        let _ = vm.execute_program_with_bsp(think_fn, fx, Some(bsp));
         vm.set_global_f32(GL_TIME, sv_time);
     }
     !vm.edicts[ent_idx].free
@@ -929,19 +1025,36 @@ pub fn sv_physics(
 
         if movetype == MOVETYPE_PUSH {
             let ltime = vm.edicts[i].get_f32(EV_LTIME);
-            let vel = vm.edicts[i].get_vec3(EV_VELOCITY);
-            if vel[0] != 0.0 || vel[1] != 0.0 || vel[2] != 0.0 {
-                let org = vm.edicts[i].get_vec3(EV_ORIGIN);
-                vm.edicts[i].set_vec3(EV_ORIGIN, vec3_ma(org, dt, vel));
-                link_edict_bounds(vm, i);
+            let thinktime = vm.edicts[i].get_f32(EV_NEXTTHINK);
+            let movetime = if thinktime > 0.0 && thinktime < ltime + dt {
+                let rem = thinktime - ltime;
+                if rem < 0.0 { 0.0 } else { rem }
+            } else {
+                dt
+            };
+            if movetime > 0.0 {
+                let vel = vm.edicts[i].get_vec3(EV_VELOCITY);
+                if vel[0] != 0.0 || vel[1] != 0.0 || vel[2] != 0.0 {
+                    let org = vm.edicts[i].get_vec3(EV_ORIGIN);
+                    vm.edicts[i].set_vec3(EV_ORIGIN, vec3_ma(org, movetime, vel));
+                    link_edict_bounds(vm, i);
+                }
+                vm.edicts[i].set_f32(EV_LTIME, ltime + movetime);
             }
-            vm.edicts[i].set_f32(EV_LTIME, ltime + dt);
-            let _ = sv_run_think(vm, i, dt, fx);
+            if thinktime > 0.0 && ltime + movetime >= thinktime {
+                let think_fn = vm.edicts[i].get_i32(EV_THINK) as usize;
+                vm.edicts[i].set_f32(EV_NEXTTHINK, 0.0);
+                if think_fn > 0 {
+                    vm.set_global_i32(GL_SELF, i as i32);
+                    vm.set_global_i32(GL_OTHER, 0);
+                    let _ = vm.execute_program_with_bsp(think_fn, fx, Some(bsp));
+                }
+            }
             i = i + 1;
             continue;
         }
 
-        if !sv_run_think(vm, i, dt, fx) {
+        if !sv_run_think(bsp, vm, i, dt, fx) {
             i = i + 1;
             continue;
         }
@@ -1002,7 +1115,7 @@ pub fn sv_physics(
                     }
                 }
             }
-            sv_touch_triggers(vm, i, fx);
+            sv_touch_triggers(bsp, vm, i, fx);
             i = i + 1;
             continue;
         }
@@ -1015,7 +1128,7 @@ pub fn sv_physics(
                 vm.edicts[i].set_vec3(EV_VELOCITY, vel);
             }
             let _ = sv_fly_move(bsp, vm, i, dt, fx);
-            sv_touch_triggers(vm, i, fx);
+            sv_touch_triggers(bsp, vm, i, fx);
             i = i + 1;
             continue;
         }
@@ -1072,9 +1185,9 @@ pub fn sv_physics(
                         vm.edicts[i].set_i32(EV_GROUNDENTITY, tr.ent_idx);
                     }
                 }
-                call_impact(vm, i, tr.ent_idx as usize, fx);
+                call_impact(bsp, vm, i, tr.ent_idx as usize, fx);
             }
-            sv_touch_triggers(vm, i, fx);
+            sv_touch_triggers(bsp, vm, i, fx);
         }
 
         i = i + 1;

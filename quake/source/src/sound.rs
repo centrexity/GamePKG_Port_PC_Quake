@@ -361,12 +361,8 @@ impl SoundMixer {
             return;
         }
 
-        let mut i: usize = 0;
-        while i < frames {
-            self.mix_left[i] = 0.0;
-            self.mix_right[i] = 0.0;
-            i = i + 1;
-        }
+        self.mix_left[..frames].fill(0.0);
+        self.mix_right[..frames].fill(0.0);
 
         let mut ci: usize = 0;
         while ci < self.channels.len() {
@@ -388,6 +384,34 @@ impl SoundMixer {
             let rg = self.channels[ci].right_gain;
             let mut phase = self.channels[ci].phase;
             let mut alive = true;
+
+            if lg <= 0.00001 && rg <= 0.00001 {
+                // Silent/out-of-range channel: advance phase without mixing.
+                phase = phase + step_rate * (frames as f32);
+                if (phase as usize) >= sample_len {
+                    match loop_start {
+                        Some(ls) => {
+                            let loop_len = sample_len - ls;
+                            if loop_len == 0 {
+                                alive = false;
+                            } else {
+                                while (phase as usize) >= sample_len {
+                                    phase = phase - (loop_len as f32);
+                                }
+                            }
+                        }
+                        None => {
+                            alive = false;
+                        }
+                    }
+                }
+                self.channels[ci].phase = phase;
+                if !alive {
+                    self.channels[ci].active = false;
+                }
+                ci = ci + 1;
+                continue;
+            }
 
             let lg_v = [lg; 8];
             let rg_v = [rg; 8];
@@ -489,12 +513,8 @@ impl SoundMixer {
         if out_stereo.len() < frames * 2 {
             return;
         }
-        let mut i: usize = 0;
-        while i < frames {
-            self.mix_left[i] = 0.0;
-            self.mix_right[i] = 0.0;
-            i = i + 1;
-        }
+        self.mix_left[..frames].fill(0.0);
+        self.mix_right[..frames].fill(0.0);
 
         let mut ci: usize = 0;
         while ci < self.channels.len() {
@@ -555,13 +575,14 @@ impl SoundMixer {
         self.total_frames_mixed = self.total_frames_mixed + (frames as u64);
     }
 
-    // Mix and submit stereo 48 kHz audio for elapsed frame duration `dt`.
+    // Mix and submit stereo 48 kHz audio for elapsed frame duration `dt` without heap allocation.
     pub fn submit_for_dt(&mut self, dt: f32, global_vol: f32) -> usize {
         let clamped_dt = clamp_f32(dt, 0.0, 0.1);
         self.sample_accum = self.sample_accum + clamped_dt * (MIX_RATE as f32);
         let mut frames_left = self.sample_accum as usize;
         self.sample_accum = self.sample_accum - (frames_left as f32);
         let mut submitted: usize = 0;
+        let mut local_buf = [0i16; MAX_AUDIO_CHUNK_FRAMES * 2];
 
         while frames_left > 0 {
             let chunk = if frames_left > MAX_AUDIO_CHUNK_FRAMES {
@@ -569,10 +590,9 @@ impl SoundMixer {
             } else {
                 frames_left
             };
-            let mut local_buf = Vec::new();
-            local_buf.resize(chunk * 2, 0i16);
-            self.mix_frames_simd(chunk, global_vol, &mut local_buf);
-            let _ = crate::gamepkg::audio(&local_buf, 2);
+            let slice_len = chunk * 2;
+            self.mix_frames_simd(chunk, global_vol, &mut local_buf[..slice_len]);
+            let _ = crate::gamepkg::audio(&local_buf[..slice_len], 2);
             submitted = submitted + chunk;
             frames_left = frames_left - chunk;
         }

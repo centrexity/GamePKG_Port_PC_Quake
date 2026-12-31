@@ -48,9 +48,13 @@ pub struct BspMipTex {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub w_mask: usize,
+    pub h_mask: usize,
+    pub is_pot: bool,
     pub pixels: Vec<u8>,
     pub is_sky: bool,
     pub is_turb: bool,
+    pub anim_seq: Vec<usize>,
 }
 
 pub struct BspNode {
@@ -153,9 +157,13 @@ fn make_checker_texture(name: &str) -> BspMipTex {
         name: String::from(name),
         width: 16,
         height: 16,
+        w_mask: 15,
+        h_mask: 15,
+        is_pot: true,
         pixels: pixels,
         is_sky: false,
         is_turb: false,
+        anim_seq: Vec::new(),
     }
 }
 
@@ -274,13 +282,18 @@ impl BspModel {
                             pixels.extend_from_slice(&tex_bytes[m + ofs0..m + ofs0 + pix_count]);
                             let is_sky = starts_with_ci(&tname, "sky");
                             let is_turb = tname.starts_with("*");
+                            let is_pot = (tw & (tw - 1)) == 0 && (th & (th - 1)) == 0;
                             textures.push(BspMipTex {
                                 name: tname,
                                 width: tw,
                                 height: th,
+                                w_mask: (tw - 1) as usize,
+                                h_mask: (th - 1) as usize,
+                                is_pot: is_pot,
                                 pixels: pixels,
                                 is_sky: is_sky,
                                 is_turb: is_turb,
+                                anim_seq: Vec::new(),
                             });
                         }
                     }
@@ -288,6 +301,7 @@ impl BspModel {
                 }
             }
         }
+        link_animated_textures(&mut textures);
 
         // Vertices (12 bytes each)
         let vert_bytes = lump_slice(data, &lumps, LUMP_VERTEXES)?;
@@ -805,4 +819,62 @@ fn calc_surface_extents(
         axis = axis + 1;
     }
     (tmins, exts)
+}
+
+fn link_animated_textures(textures: &mut Vec<BspMipTex>) {
+    let count = textures.len();
+    let mut i: usize = 0;
+    while i < count {
+        let nb = textures[i].name.as_bytes();
+        if nb.len() >= 3 && nb[0] == b'+' && nb[1] >= b'0' && nb[1] <= b'9' {
+            let mut seq: Vec<usize> = Vec::new();
+            let mut digit: u8 = b'0';
+            while digit <= b'9' {
+                let mut found: Option<usize> = None;
+                let mut j: usize = 0;
+                while j < count {
+                    let jb = textures[j].name.as_bytes();
+                    if jb.len() == nb.len() && jb[0] == b'+' && jb[1] == digit {
+                        let mut same = true;
+                        let mut k: usize = 2;
+                        while k < nb.len() {
+                            if ascii_lower_byte(jb[k]) != ascii_lower_byte(nb[k]) {
+                                same = false;
+                                break;
+                            }
+                            k = k + 1;
+                        }
+                        if same {
+                            found = Some(j);
+                            break;
+                        }
+                    }
+                    j = j + 1;
+                }
+                match found {
+                    Some(idx) => seq.push(idx),
+                    None => break,
+                }
+                digit = digit + 1;
+            }
+            if seq.len() > 1 {
+                textures[i].anim_seq = seq;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+impl BspModel {
+    pub fn animated_texture_idx(&self, base_idx: usize, time: f32) -> usize {
+        if base_idx >= self.textures.len() {
+            return base_idx;
+        }
+        let seq = &self.textures[base_idx].anim_seq;
+        if seq.len() <= 1 {
+            return base_idx;
+        }
+        let frame = ((time * 5.0) as usize) % seq.len();
+        seq[frame]
+    }
 }

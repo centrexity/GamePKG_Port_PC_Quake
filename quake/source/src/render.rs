@@ -1,9 +1,9 @@
 // Quake 1x-4x software 3D renderer:
-// - BSP v29 PVS/frustum traversal, animated lightstyles, dynamic lights
-// - Perspective-correct Z-buffered BSP polygon rasterizer
-// - Dual-layer scrolling sky (`sky*`) and sinusoidal turbulent water/lava warp (`*`)
-// - Alias MDL Gouraud-shaded triangle rasterizer (`ANORMS` + seam UV handling)
-// - Camera-aligned SPR billboard sprites and Z-buffered particles
+// - Front-to-back BSP v29 PVS/frustum traversal, animated +0..+9 textures
+// - Pre-baked per-face lightmaps combining 4 animated lightstyles + projected dynamic lights
+// - Exact scanline edge-walking rasterizer with authentic Quake 16-pixel affine span subdivision
+// - Power-of-two bitmask texture wrapping & 256-entry LUT sinusoidal water/lava warp (`*`)
+// - Dual-layer scrolling sky (`sky*`), Alias MDL Gouraud triangles (`ANORMS`), SPR & particles
 
 use crate::bsp::{BspFace, BspMipTex, BspModel, TEX_SPECIAL};
 use crate::mdl::{MdlModel, ANORMS};
@@ -16,6 +16,45 @@ use crate::video::{Video, TRANSPARENT_COLOR};
 pub const MAX_LIGHTSTYLES: usize = 64;
 const NEAR_CLIP_Z: f32 = 4.0;
 const MAX_POLY_VERTS: usize = 32;
+const SPAN_STEP: i32 = 16;
+const MAX_LM_DIM: usize = 32;
+const MAX_LM_CELLS: usize = MAX_LM_DIM * MAX_LM_DIM;
+
+// Precomputed 256-entry turbulence sine table: 8.0 * sin(i * 2*pi / 256) (WinQuake d_scan.c).
+const TURB_SIN: [f32; 256] = [
+    0.0000, 0.1963, 0.3925, 0.5885, 0.7841, 0.9793, 1.1738, 1.3677,
+    1.5607, 1.7528, 1.9438, 2.1337, 2.3223, 2.5095, 2.6951, 2.8792,
+    3.0615, 3.2419, 3.4204, 3.5969, 3.7712, 3.9432, 4.1128, 4.2800,
+    4.4446, 4.6065, 4.7656, 4.9219, 5.0751, 5.2254, 5.3725, 5.5163,
+    5.6569, 5.7940, 5.9276, 6.0577, 6.1841, 6.3068, 6.4257, 6.5407,
+    6.6518, 6.7588, 6.8618, 6.9607, 7.0554, 7.1458, 7.2319, 7.3137,
+    7.3910, 7.4639, 7.5324, 7.5962, 7.6555, 7.7102, 7.7603, 7.8056,
+    7.8463, 7.8822, 7.9134, 7.9398, 7.9615, 7.9783, 7.9904, 7.9976,
+    8.0000, 7.9976, 7.9904, 7.9783, 7.9615, 7.9398, 7.9134, 7.8822,
+    7.8463, 7.8056, 7.7603, 7.7102, 7.6555, 7.5962, 7.5324, 7.4639,
+    7.3910, 7.3137, 7.2319, 7.1458, 7.0554, 6.9607, 6.8618, 6.7588,
+    6.6518, 6.5407, 6.4257, 6.3068, 6.1841, 6.0577, 5.9276, 5.7940,
+    5.6569, 5.5163, 5.3725, 5.2254, 5.0751, 4.9219, 4.7656, 4.6065,
+    4.4446, 4.2800, 4.1128, 3.9432, 3.7712, 3.5969, 3.4204, 3.2419,
+    3.0615, 2.8792, 2.6951, 2.5095, 2.3223, 2.1337, 1.9438, 1.7528,
+    1.5607, 1.3677, 1.1738, 0.9793, 0.7841, 0.5885, 0.3925, 0.1963,
+    0.0000, -0.1963, -0.3925, -0.5885, -0.7841, -0.9793, -1.1738, -1.3677,
+    -1.5607, -1.7528, -1.9438, -2.1337, -2.3223, -2.5095, -2.6951, -2.8792,
+    -3.0615, -3.2419, -3.4204, -3.5969, -3.7712, -3.9432, -4.1128, -4.2800,
+    -4.4446, -4.6065, -4.7656, -4.9219, -5.0751, -5.2254, -5.3725, -5.5163,
+    -5.6569, -5.7940, -5.9276, -6.0577, -6.1841, -6.3068, -6.4257, -6.5407,
+    -6.6518, -6.7588, -6.8618, -6.9607, -7.0554, -7.1458, -7.2319, -7.3137,
+    -7.3910, -7.4639, -7.5324, -7.5962, -7.6555, -7.7102, -7.7603, -7.8056,
+    -7.8463, -7.8822, -7.9134, -7.9398, -7.9615, -7.9783, -7.9904, -7.9976,
+    -8.0000, -7.9976, -7.9904, -7.9783, -7.9615, -7.9398, -7.9134, -7.8822,
+    -7.8463, -7.8056, -7.7603, -7.7102, -7.6555, -7.5962, -7.5324, -7.4639,
+    -7.3910, -7.3137, -7.2319, -7.1458, -7.0554, -6.9607, -6.8618, -6.7588,
+    -6.6518, -6.5407, -6.4257, -6.3068, -6.1841, -6.0577, -5.9276, -5.7940,
+    -5.6569, -5.5163, -5.3725, -5.2254, -5.0751, -4.9219, -4.7656, -4.6065,
+    -4.4446, -4.2800, -4.1128, -3.9432, -3.7712, -3.5969, -3.4204, -3.2419,
+    -3.0615, -2.8792, -2.6951, -2.5095, -2.3223, -2.1337, -1.9438, -1.7528,
+    -1.5607, -1.3677, -1.1738, -0.9793, -0.7841, -0.5885, -0.3925, -0.1963,
+];
 
 pub struct DLight {
     pub origin: [f32; 3],
@@ -141,6 +180,237 @@ impl LightStyleTable {
     }
 }
 
+struct BakedLightmap {
+    levels: [u8; MAX_LM_CELLS],
+    w: usize,
+    h: usize,
+    w_max: f32,
+    h_max: f32,
+    texmin_s: f32,
+    texmin_t: f32,
+    uniform: bool,
+    uniform_lvl: usize,
+}
+
+impl BakedLightmap {
+    fn uniform_level(lvl: usize) -> BakedLightmap {
+        let clamped = if lvl > 63 { 63 } else { lvl };
+        BakedLightmap {
+            levels: [clamped as u8; MAX_LM_CELLS],
+            w: 1,
+            h: 1,
+            w_max: 0.0,
+            h_max: 0.0,
+            texmin_s: 0.0,
+            texmin_t: 0.0,
+            uniform: true,
+            uniform_lvl: clamped,
+        }
+    }
+}
+
+// Pre-bake a BSP face's lightmap once per face (WinQuake r_light.c R_BuildLightMap + R_AddDynamicLights),
+// combining all 4 animated lightstyles and any intersecting dynamic lights onto the 16-texel grid.
+fn bake_face_lightmap(
+    bsp: &BspModel,
+    face: &BspFace,
+    model_offset: [f32; 3],
+    styles: &LightStyleTable,
+    dlights: &[DLight],
+    fullbright: bool,
+) -> BakedLightmap {
+    if fullbright {
+        return BakedLightmap::uniform_level(0);
+    }
+
+    let lm_w = if face.light_w == 0 {
+        1
+    } else if face.light_w > MAX_LM_DIM {
+        MAX_LM_DIM
+    } else {
+        face.light_w
+    };
+    let lm_h = if face.light_h == 0 {
+        1
+    } else if face.light_h > MAX_LM_DIM {
+        MAX_LM_DIM
+    } else {
+        face.light_h
+    };
+    let cells = lm_w * lm_h;
+    let plane = &bsp.planes[face.planenum];
+
+    // Quick reject: see if any dynamic light touches this face's plane.
+    let mut any_dlight = false;
+    let mut di: usize = 0;
+    while di < dlights.len() {
+        let dl = &dlights[di];
+        if dl.radius > 0.0 {
+            let rel = vec3_sub(dl.origin, model_offset);
+            let pdist = plane.dot_point(rel).abs();
+            if pdist < dl.radius {
+                any_dlight = true;
+                break;
+            }
+        }
+        di = di + 1;
+    }
+
+    if (face.lightofs < 0 || bsp.lighting.is_empty()) && !any_dlight {
+        return BakedLightmap::uniform_level(23);
+    }
+
+    let mut accum = [0.0f32; MAX_LM_CELLS];
+    if face.lightofs >= 0 && !bsp.lighting.is_empty() {
+        let src_w = face.light_w.max(1);
+        let src_map_size = src_w * face.light_h.max(1);
+        let mut m: usize = 0;
+        while m < 4 {
+            let st = face.styles[m];
+            if st == 255 {
+                break;
+            }
+            let base = (face.lightofs as usize) + m * src_map_size;
+            if base + src_map_size <= bsp.lighting.len() {
+                let scale = if (st as usize) < MAX_LIGHTSTYLES {
+                    (styles.values[st as usize] as f32) / 256.0
+                } else {
+                    1.0
+                };
+                let mut ty: usize = 0;
+                while ty < lm_h {
+                    let dst_row = ty * lm_w;
+                    let src_row = base + ty * src_w;
+                    let mut tx: usize = 0;
+                    while tx < lm_w {
+                        accum[dst_row + tx] =
+                            accum[dst_row + tx] + (bsp.lighting[src_row + tx] as f32) * scale;
+                        tx = tx + 1;
+                    }
+                    ty = ty + 1;
+                }
+            }
+            m = m + 1;
+        }
+    } else {
+        let mut idx: usize = 0;
+        while idx < cells {
+            accum[idx] = 160.0;
+            idx = idx + 1;
+        }
+    }
+
+    // Fold intersecting dynamic lights onto the face's 16-texel lightmap grid.
+    if any_dlight {
+        let ti = &bsp.texinfos[face.texinfo];
+        let mut dl_i: usize = 0;
+        while dl_i < dlights.len() {
+            let dl = &dlights[dl_i];
+            if dl.radius > 0.0 {
+                let rel = vec3_sub(dl.origin, model_offset);
+                let signed_dist = plane.dot_point(rel);
+                let rad = dl.radius - signed_dist.abs();
+                if rad > 0.0 {
+                    let impact = [
+                        rel[0] - plane.normal[0] * signed_dist,
+                        rel[1] - plane.normal[1] * signed_dist,
+                        rel[2] - plane.normal[2] * signed_dist,
+                    ];
+                    let local_s = impact[0] * ti.vecs[0][0]
+                        + impact[1] * ti.vecs[0][1]
+                        + impact[2] * ti.vecs[0][2]
+                        + ti.vecs[0][3]
+                        - (face.texturemins[0] as f32);
+                    let local_t = impact[0] * ti.vecs[1][0]
+                        + impact[1] * ti.vecs[1][1]
+                        + impact[2] * ti.vecs[1][2]
+                        + ti.vecs[1][3]
+                        - (face.texturemins[1] as f32);
+                    let rad_sq = rad * rad;
+                    let mut ty: usize = 0;
+                    while ty < lm_h {
+                        let dt = ((ty * 16) as f32) - local_t;
+                        let dt_sq = dt * dt;
+                        if dt_sq < rad_sq {
+                            let row = ty * lm_w;
+                            let mut tx: usize = 0;
+                            while tx < lm_w {
+                                let ds = ((tx * 16) as f32) - local_s;
+                                let d_sq = ds * ds + dt_sq;
+                                if d_sq < rad_sq {
+                                    accum[row + tx] = accum[row + tx] + (rad - d_sq.sqrt());
+                                }
+                                tx = tx + 1;
+                            }
+                        }
+                        ty = ty + 1;
+                    }
+                }
+            }
+            dl_i = dl_i + 1;
+        }
+    }
+
+    let mut out = BakedLightmap {
+        levels: [0u8; MAX_LM_CELLS],
+        w: lm_w,
+        h: lm_h,
+        w_max: (lm_w.saturating_sub(1)) as f32,
+        h_max: (lm_h.saturating_sub(1)) as f32,
+        texmin_s: face.texturemins[0] as f32,
+        texmin_t: face.texturemins[1] as f32,
+        uniform: false,
+        uniform_lvl: 0,
+    };
+
+    let mut min_lvl: u8 = 63;
+    let mut max_lvl: u8 = 0;
+    let mut idx: usize = 0;
+    while idx < cells {
+        let norm = clamp_f32(accum[idx] * (1.0 / 255.0), 0.0, 1.0);
+        let raw_lvl = ((1.0 - norm) * 63.0) as u8;
+        let lvl = if raw_lvl > 63 { 63 } else { raw_lvl };
+        out.levels[idx] = lvl;
+        if lvl < min_lvl {
+            min_lvl = lvl;
+        }
+        if lvl > max_lvl {
+            max_lvl = lvl;
+        }
+        idx = idx + 1;
+    }
+
+    if min_lvl == max_lvl {
+        out.uniform = true;
+        out.uniform_lvl = min_lvl as usize;
+    }
+    out
+}
+
+fn sample_baked_lightmap(lm: &BakedLightmap, u: f32, v: f32) -> usize {
+    if lm.uniform {
+        return lm.uniform_lvl;
+    }
+    let ls = clamp_f32((u - lm.texmin_s) * 0.0625, 0.0, lm.w_max);
+    let lt = clamp_f32((v - lm.texmin_t) * 0.0625, 0.0, lm.h_max);
+    let s0 = ls as usize;
+    let t0 = lt as usize;
+    let s1 = if s0 + 1 < lm.w { s0 + 1 } else { s0 };
+    let t1 = if t0 + 1 < lm.h { t0 + 1 } else { t0 };
+    let frac_s = ls - (s0 as f32);
+    let frac_t = lt - (t0 as f32);
+    let r0 = t0 * lm.w;
+    let r1 = t1 * lm.w;
+    let c00 = lm.levels[r0 + s0] as f32;
+    let c10 = lm.levels[r0 + s1] as f32;
+    let c01 = lm.levels[r1 + s0] as f32;
+    let c11 = lm.levels[r1 + s1] as f32;
+    let top_v = c00 + (c10 - c00) * frac_s;
+    let bot_v = c01 + (c11 - c01) * frac_s;
+    let res = (top_v + (bot_v - top_v) * frac_t) as usize;
+    if res > 63 { 63 } else { res }
+}
+
 struct ClipVert {
     cam: [f32; 3],
     u: f32,
@@ -204,6 +474,20 @@ fn lerp_clip_vert(a: &ClipVert, b: &ClipVert, t: f32) -> ClipVert {
             a.world[1] + (b.world[1] - a.world[1]) * t,
             a.world[2] + (b.world[2] - a.world[2]) * t,
         ],
+    }
+}
+
+fn lerp_screen_vert(a: &ScreenVert, b: &ScreenVert, t: f32) -> ScreenVert {
+    ScreenVert {
+        sx: a.sx + (b.sx - a.sx) * t,
+        sy: a.sy + (b.sy - a.sy) * t,
+        inv_z: a.inv_z + (b.inv_z - a.inv_z) * t,
+        u_over_z: a.u_over_z + (b.u_over_z - a.u_over_z) * t,
+        v_over_z: a.v_over_z + (b.v_over_z - a.v_over_z) * t,
+        l_over_z: a.l_over_z + (b.l_over_z - a.l_over_z) * t,
+        wx_over_z: a.wx_over_z + (b.wx_over_z - a.wx_over_z) * t,
+        wy_over_z: a.wy_over_z + (b.wy_over_z - a.wy_over_z) * t,
+        wz_over_z: a.wz_over_z + (b.wz_over_z - a.wz_over_z) * t,
     }
 }
 
@@ -282,106 +566,6 @@ impl RenderStats {
     }
 }
 
-fn sample_face_lightmap(
-    bsp: &BspModel,
-    face: &BspFace,
-    styles: &LightStyleTable,
-    dlights: &[DLight],
-    world_pos: [f32; 3],
-    s_coord: f32,
-    t_coord: f32,
-    fullbright: bool,
-) -> usize {
-    if fullbright {
-        return 0;
-    }
-    let mut intensity: f32 = 0.0;
-    if face.lightofs >= 0 && !bsp.lighting.is_empty() {
-        let ls = clamp_f32(
-            (s_coord - (face.texturemins[0] as f32)) / 16.0,
-            0.0,
-            (face.light_w.saturating_sub(1)) as f32,
-        );
-        let lt = clamp_f32(
-            (t_coord - (face.texturemins[1] as f32)) / 16.0,
-            0.0,
-            (face.light_h.saturating_sub(1)) as f32,
-        );
-        let s0 = ls as usize;
-        let t0 = lt as usize;
-        let s1 = if s0 + 1 < face.light_w { s0 + 1 } else { s0 };
-        let t1 = if t0 + 1 < face.light_h { t0 + 1 } else { t0 };
-        let frac_s = ls - (s0 as f32);
-        let frac_t = lt - (t0 as f32);
-        let map_size = face.light_w * face.light_h;
-
-        let mut m: usize = 0;
-        while m < 4 {
-            let st = face.styles[m];
-            if st == 255 {
-                break;
-            }
-            let base = (face.lightofs as usize) + m * map_size;
-            if base + map_size <= bsp.lighting.len() {
-                let c00 = bsp.lighting[base + t0 * face.light_w + s0] as f32;
-                let c10 = bsp.lighting[base + t0 * face.light_w + s1] as f32;
-                let c01 = bsp.lighting[base + t1 * face.light_w + s0] as f32;
-                let c11 = bsp.lighting[base + t1 * face.light_w + s1] as f32;
-                let top = c00 + (c10 - c00) * frac_s;
-                let bot = c01 + (c11 - c01) * frac_s;
-                let val = top + (bot - top) * frac_t;
-                let scale = if (st as usize) < MAX_LIGHTSTYLES {
-                    (styles.values[st as usize] as f32) / 256.0
-                } else {
-                    1.0
-                };
-                intensity = intensity + val * scale;
-            }
-            m = m + 1;
-        }
-    } else {
-        intensity = 160.0;
-    }
-
-    // Add dynamic lights.
-    let mut di: usize = 0;
-    while di < dlights.len() {
-        let dl = &dlights[di];
-        if dl.radius > 0.0 {
-            let dx = world_pos[0] - dl.origin[0];
-            let dy = world_pos[1] - dl.origin[1];
-            let dz = world_pos[2] - dl.origin[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist < dl.radius {
-                intensity = intensity + (dl.radius - dist);
-            }
-        }
-        di = di + 1;
-    }
-
-    // Map Quake lightmap brightness [0..255+] to colormap row [63..0].
-    let norm = clamp_f32(intensity / 255.0, 0.0, 1.0);
-    let lvl = ((1.0 - norm) * 63.0) as usize;
-    if lvl > 63 { 63 } else { lvl }
-}
-
-fn sample_bsp_texel(tex: &BspMipTex, u: f32, v: f32, time: f32) -> u8 {
-    if tex.pixels.is_empty() || tex.width == 0 || tex.height == 0 {
-        return 0;
-    }
-    if tex.is_turb {
-        // Authentic Quake sinusoidal water/lava/slime warp.
-        let warp_u = u + ((v * 0.049 + time * 1.6).sin()) * 8.0;
-        let warp_v = v + ((u * 0.049 + time * 1.6).sin()) * 8.0;
-        let iu = wrap_mod_i32(warp_u.floor() as i32, tex.width as i32) as usize;
-        let iv = wrap_mod_i32(warp_v.floor() as i32, tex.height as i32) as usize;
-        return tex.pixels[iv * (tex.width as usize) + iu];
-    }
-    let iu = wrap_mod_i32(u.floor() as i32, tex.width as i32) as usize;
-    let iv = wrap_mod_i32(v.floor() as i32, tex.height as i32) as usize;
-    tex.pixels[iv * (tex.width as usize) + iu]
-}
-
 fn sample_sky_texel(tex: &BspMipTex, cam_org: [f32; 3], world_pos: [f32; 3], time: f32) -> u8 {
     if tex.pixels.is_empty() || tex.width < 256 || tex.height < 128 {
         return 32;
@@ -395,109 +579,348 @@ fn sample_sky_texel(tex: &BspMipTex, cam_org: [f32; 3], world_pos: [f32; 3], tim
     dy = dy * scale;
 
     // Front layer (left 128x128) scrolls at 16 px/sec, back layer (right 128x128) at 8 px/sec.
-    let s_front = wrap_mod_i32((dx + time * 16.0).floor() as i32, 128) as usize;
-    let t_front = wrap_mod_i32((dy + time * 16.0).floor() as i32, 128) as usize;
+    let s_front = ((dx + time * 16.0).floor() as i32 as usize) & 127;
+    let t_front = ((dy + time * 16.0).floor() as i32 as usize) & 127;
     let front_pix = tex.pixels[t_front * (tex.width as usize) + s_front];
     if front_pix != 0 {
         return front_pix;
     }
-    let s_back = wrap_mod_i32((dx + time * 8.0).floor() as i32, 128) as usize;
-    let t_back = wrap_mod_i32((dy + time * 8.0).floor() as i32, 128) as usize;
+    let s_back = ((dx + time * 8.0).floor() as i32 as usize) & 127;
+    let t_back = ((dy + time * 8.0).floor() as i32 as usize) & 127;
     tex.pixels[t_back * (tex.width as usize) + 128 + s_back]
+}
+
+fn draw_bsp_span(
+    video: &mut Video,
+    cam: &CameraView,
+    tex: &BspMipTex,
+    lm: &BakedLightmap,
+    is_sky: bool,
+    is_special: bool,
+    y: i32,
+    left: &ScreenVert,
+    right: &ScreenVert,
+) {
+    let (l, r) = if left.sx <= right.sx {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let dx = r.sx - l.sx;
+    if dx < 0.0001 {
+        return;
+    }
+    let w = video.width as i32;
+    let x0 = clamp_i32((l.sx - 0.5).ceil() as i32, 0, w);
+    let x1 = clamp_i32((r.sx - 0.5).ceil() as i32, 0, w);
+    if x0 >= x1 {
+        return;
+    }
+
+    let row_ofs = (y as usize) * video.width;
+    let inv_dx = 1.0 / dx;
+    let d_iz = (r.inv_z - l.inv_z) * inv_dx;
+    let prestep = ((x0 as f32) + 0.5) - l.sx;
+    let mut cur_iz = l.inv_z + d_iz * prestep;
+
+    if is_sky {
+        let d_wx = (r.wx_over_z - l.wx_over_z) * inv_dx;
+        let d_wy = (r.wy_over_z - l.wy_over_z) * inv_dx;
+        let d_wz = (r.wz_over_z - l.wz_over_z) * inv_dx;
+        let mut cur_wx = l.wx_over_z + d_wx * prestep;
+        let mut cur_wy = l.wy_over_z + d_wy * prestep;
+        let mut cur_wz = l.wz_over_z + d_wz * prestep;
+        let mut z0 = if cur_iz > 0.000001 { 1.0 / cur_iz } else { 1.0 };
+        let mut wx0 = cur_wx * z0;
+        let mut wy0 = cur_wy * z0;
+        let mut wz0 = cur_wz * z0;
+        let mut x = x0;
+        while x < x1 {
+            let rem = x1 - x;
+            let step_n = if rem > SPAN_STEP { SPAN_STEP } else { rem };
+            let step_f = step_n as f32;
+            let end_iz = cur_iz + d_iz * step_f;
+            let end_wx = cur_wx + d_wx * step_f;
+            let end_wy = cur_wy + d_wy * step_f;
+            let end_wz = cur_wz + d_wz * step_f;
+            let z1 = if end_iz > 0.000001 { 1.0 / end_iz } else { z0 };
+            let wx1 = end_wx * z1;
+            let wy1 = end_wy * z1;
+            let wz1 = end_wz * z1;
+            let inv_step = 1.0 / step_f;
+            let dwx = (wx1 - wx0) * inv_step;
+            let dwy = (wy1 - wy0) * inv_step;
+            let dwz = (wz1 - wz0) * inv_step;
+            let mut iz = cur_iz;
+            let mut wx = wx0;
+            let mut wy = wy0;
+            let mut wz = wz0;
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    video.frame[idx] = sample_sky_texel(tex, cam.origin, [wx, wy, wz], cam.time);
+                }
+                iz = iz + d_iz;
+                wx = wx + dwx;
+                wy = wy + dwy;
+                wz = wz + dwz;
+                k = k + 1;
+            }
+            cur_iz = end_iz;
+            cur_wx = end_wx;
+            cur_wy = end_wy;
+            cur_wz = end_wz;
+            z0 = z1;
+            wx0 = wx1;
+            wy0 = wy1;
+            wz0 = wz1;
+            x = x + step_n;
+        }
+        return;
+    }
+
+    if tex.pixels.is_empty() || tex.width == 0 || tex.height == 0 {
+        return;
+    }
+
+    let tex_pixels = &tex.pixels;
+    let tex_w = tex.width as usize;
+    let tex_wi = tex.width as i32;
+    let tex_hi = tex.height as i32;
+    let w_mask = tex.w_mask;
+    let h_mask = tex.h_mask;
+    let is_pot = tex.is_pot;
+    let is_turb = tex.is_turb;
+    let has_cmap = video.colormap.len() >= 16384;
+    let turb_phase = (cam.time * 65.19) as i32;
+
+    let d_uz = (r.u_over_z - l.u_over_z) * inv_dx;
+    let d_vz = (r.v_over_z - l.v_over_z) * inv_dx;
+    let mut cur_uz = l.u_over_z + d_uz * prestep;
+    let mut cur_vz = l.v_over_z + d_vz * prestep;
+    let mut z0 = if cur_iz > 0.000001 { 1.0 / cur_iz } else { 1.0 };
+    let mut u0 = cur_uz * z0;
+    let mut v0 = cur_vz * z0;
+
+    let mut x = x0;
+    while x < x1 {
+        let rem = x1 - x;
+        let step_n = if rem > SPAN_STEP { SPAN_STEP } else { rem };
+        let step_f = step_n as f32;
+        let end_iz = cur_iz + d_iz * step_f;
+        let end_uz = cur_uz + d_uz * step_f;
+        let end_vz = cur_vz + d_vz * step_f;
+        let z1 = if end_iz > 0.000001 { 1.0 / end_iz } else { z0 };
+        let u1 = end_uz * z1;
+        let v1 = end_vz * z1;
+        let inv_step = 1.0 / step_f;
+        let du = (u1 - u0) * inv_step;
+        let dv = (v1 - v0) * inv_step;
+
+        let mut iz = cur_iz;
+        let mut u = u0;
+        let mut v = v0;
+
+        if is_turb {
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    let ui = u.floor() as i32;
+                    let vi = v.floor() as i32;
+                    let wu = u + TURB_SIN[((vi * 2 + turb_phase) as usize) & 255];
+                    let wv = v + TURB_SIN[((ui * 2 + turb_phase) as usize) & 255];
+                    let iu = if is_pot {
+                        (wu.floor() as i32 as usize) & w_mask
+                    } else {
+                        wrap_mod_i32(wu.floor() as i32, tex_wi) as usize
+                    };
+                    let iv = if is_pot {
+                        (wv.floor() as i32 as usize) & h_mask
+                    } else {
+                        wrap_mod_i32(wv.floor() as i32, tex_hi) as usize
+                    };
+                    video.frame[idx] = tex_pixels[iv * tex_w + iu];
+                }
+                iz = iz + d_iz;
+                u = u + du;
+                v = v + dv;
+                k = k + 1;
+            }
+        } else if is_special {
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    let iu = if is_pot {
+                        (u.floor() as i32 as usize) & w_mask
+                    } else {
+                        wrap_mod_i32(u.floor() as i32, tex_wi) as usize
+                    };
+                    let iv = if is_pot {
+                        (v.floor() as i32 as usize) & h_mask
+                    } else {
+                        wrap_mod_i32(v.floor() as i32, tex_hi) as usize
+                    };
+                    video.frame[idx] = tex_pixels[iv * tex_w + iu];
+                }
+                iz = iz + d_iz;
+                u = u + du;
+                v = v + dv;
+                k = k + 1;
+            }
+        } else if lm.uniform && is_pot && has_cmap {
+            let cmap_base = lm.uniform_lvl << 8;
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    let iu = (u.floor() as i32 as usize) & w_mask;
+                    let iv = (v.floor() as i32 as usize) & h_mask;
+                    let texel = tex_pixels[iv * tex_w + iu] as usize;
+                    video.frame[idx] = video.colormap[cmap_base + texel];
+                }
+                iz = iz + d_iz;
+                u = u + du;
+                v = v + dv;
+                k = k + 1;
+            }
+        } else if is_pot && has_cmap {
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    let iu = (u.floor() as i32 as usize) & w_mask;
+                    let iv = (v.floor() as i32 as usize) & h_mask;
+                    let texel = tex_pixels[iv * tex_w + iu] as usize;
+                    let lvl = sample_baked_lightmap(lm, u, v);
+                    video.frame[idx] = video.colormap[(lvl << 8) + texel];
+                }
+                iz = iz + d_iz;
+                u = u + du;
+                v = v + dv;
+                k = k + 1;
+            }
+        } else {
+            let mut k: i32 = 0;
+            while k < step_n {
+                let idx = row_ofs + ((x + k) as usize);
+                if iz > video.zbuf[idx] {
+                    video.zbuf[idx] = iz;
+                    let iu = if is_pot {
+                        (u.floor() as i32 as usize) & w_mask
+                    } else {
+                        wrap_mod_i32(u.floor() as i32, tex_wi) as usize
+                    };
+                    let iv = if is_pot {
+                        (v.floor() as i32 as usize) & h_mask
+                    } else {
+                        wrap_mod_i32(v.floor() as i32, tex_hi) as usize
+                    };
+                    let texel = tex_pixels[iv * tex_w + iu];
+                    let lvl = sample_baked_lightmap(lm, u, v);
+                    video.frame[idx] = video.shade_color(texel, lvl);
+                }
+                iz = iz + d_iz;
+                u = u + du;
+                v = v + dv;
+                k = k + 1;
+            }
+        }
+
+        cur_iz = end_iz;
+        cur_uz = end_uz;
+        cur_vz = end_vz;
+        z0 = z1;
+        u0 = u1;
+        v0 = v1;
+        x = x + step_n;
+    }
 }
 
 fn rasterize_bsp_triangle(
     video: &mut Video,
     cam: &CameraView,
-    bsp: &BspModel,
-    face: &BspFace,
     tex: &BspMipTex,
-    styles: &LightStyleTable,
-    dlights: &[DLight],
+    lm: &BakedLightmap,
+    is_sky: bool,
+    is_special: bool,
     v0: &ScreenVert,
     v1: &ScreenVert,
     v2: &ScreenVert,
 ) {
-    let w = video.width as i32;
     let h = cam.view_h as i32;
-
-    let min_xf = v0.sx.min(v1.sx).min(v2.sx);
-    let max_xf = v0.sx.max(v1.sx).max(v2.sx);
-    let min_yf = v0.sy.min(v1.sy).min(v2.sy);
-    let max_yf = v0.sy.max(v1.sy).max(v2.sy);
-
-    let min_x = clamp_i32(min_xf.floor() as i32, 0, w - 1);
-    let max_x = clamp_i32(max_xf.ceil() as i32, 0, w - 1);
-    let min_y = clamp_i32(min_yf.floor() as i32, 0, h - 1);
-    let max_y = clamp_i32(max_yf.ceil() as i32, 0, h - 1);
-    if min_x > max_x || min_y > max_y {
+    if h <= 0 || video.width == 0 {
         return;
     }
 
-    let area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-    if area.abs() < 0.0001 {
+    // Sort triangle vertices by sy ascending: top_v.sy <= mid_v.sy <= bot_v.sy.
+    let mut a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    if b.sy < a.sy {
+        let tmp = a;
+        a = b;
+        b = tmp;
+    }
+    if c.sy < b.sy {
+        let tmp = b;
+        b = c;
+        c = tmp;
+    }
+    if b.sy < a.sy {
+        let tmp = a;
+        a = b;
+        b = tmp;
+    }
+
+    let total_h = c.sy - a.sy;
+    if total_h < 0.001 || c.sy < 0.0 || a.sy >= (h as f32) {
         return;
     }
-    let inv_area = 1.0 / area;
 
-    let is_sky = tex.is_sky;
-    let is_special = is_sky || tex.is_turb || ((bsp.texinfos[face.texinfo].flags & TEX_SPECIAL) != 0);
-
-    let mut y = min_y;
-    while y <= max_y {
-        let py = (y as f32) + 0.5;
-        let row_ofs = (y as usize) * video.width;
-        let mut x = min_x;
-        while x <= max_x {
-            let px = (x as f32) + 0.5;
-            let w0 = ((v1.sx - px) * (v2.sy - py) - (v1.sy - py) * (v2.sx - px)) * inv_area;
-            let w1 = ((v2.sx - px) * (v0.sy - py) - (v2.sy - py) * (v0.sx - px)) * inv_area;
-            let w2 = 1.0 - w0 - w1;
-
-            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                let inv_z = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z;
-                let idx = row_ofs + (x as usize);
-                if inv_z > video.zbuf[idx] {
-                    video.zbuf[idx] = inv_z;
-                    let z = 1.0 / inv_z;
-                    let color = if is_sky {
-                        let wp = [
-                            (w0 * v0.wx_over_z + w1 * v1.wx_over_z + w2 * v2.wx_over_z) * z,
-                            (w0 * v0.wy_over_z + w1 * v1.wy_over_z + w2 * v2.wy_over_z) * z,
-                            (w0 * v0.wz_over_z + w1 * v1.wz_over_z + w2 * v2.wz_over_z) * z,
-                        ];
-                        sample_sky_texel(tex, cam.origin, wp, cam.time)
-                    } else {
-                        let u = (w0 * v0.u_over_z + w1 * v1.u_over_z + w2 * v2.u_over_z) * z;
-                        let v = (w0 * v0.v_over_z + w1 * v1.v_over_z + w2 * v2.v_over_z) * z;
-                        let texel = sample_bsp_texel(tex, u, v, cam.time);
-                        if is_special {
-                            texel
-                        } else {
-                            let wp = [
-                                (w0 * v0.wx_over_z + w1 * v1.wx_over_z + w2 * v2.wx_over_z) * z,
-                                (w0 * v0.wy_over_z + w1 * v1.wy_over_z + w2 * v2.wy_over_z) * z,
-                                (w0 * v0.wz_over_z + w1 * v1.wz_over_z + w2 * v2.wz_over_z) * z,
-                            ];
-                            let lvl = sample_face_lightmap(
-                                bsp,
-                                face,
-                                styles,
-                                dlights,
-                                wp,
-                                u,
-                                v,
-                                cam.fullbright,
-                            );
-                            video.shade_color(texel, lvl)
-                        }
-                    };
-                    video.frame[idx] = color;
-                }
-            }
-            x = x + 1;
+    // Upper half: [a.sy .. b.sy)
+    let upper_h = b.sy - a.sy;
+    if upper_h > 0.0001 {
+        let y0 = clamp_i32((a.sy - 0.5).ceil() as i32, 0, h);
+        let y1 = clamp_i32((b.sy - 0.5).ceil() as i32, 0, h);
+        let inv_total = 1.0 / total_h;
+        let inv_upper = 1.0 / upper_h;
+        let mut y = y0;
+        while y < y1 {
+            let py = (y as f32) + 0.5;
+            let t_long = clamp_f32((py - a.sy) * inv_total, 0.0, 1.0);
+            let t_short = clamp_f32((py - a.sy) * inv_upper, 0.0, 1.0);
+            let e_long = lerp_screen_vert(a, c, t_long);
+            let e_short = lerp_screen_vert(a, b, t_short);
+            draw_bsp_span(video, cam, tex, lm, is_sky, is_special, y, &e_long, &e_short);
+            y = y + 1;
         }
-        y = y + 1;
+    }
+
+    // Lower half: [b.sy .. c.sy)
+    let lower_h = c.sy - b.sy;
+    if lower_h > 0.0001 {
+        let y0 = clamp_i32((b.sy - 0.5).ceil() as i32, 0, h);
+        let y1 = clamp_i32((c.sy - 0.5).ceil() as i32, 0, h);
+        let inv_total = 1.0 / total_h;
+        let inv_lower = 1.0 / lower_h;
+        let mut y = y0;
+        while y < y1 {
+            let py = (y as f32) + 0.5;
+            let t_long = clamp_f32((py - a.sy) * inv_total, 0.0, 1.0);
+            let t_short = clamp_f32((py - b.sy) * inv_lower, 0.0, 1.0);
+            let e_long = lerp_screen_vert(a, c, t_long);
+            let e_short = lerp_screen_vert(b, c, t_short);
+            draw_bsp_span(video, cam, tex, lm, is_sky, is_special, y, &e_long, &e_short);
+            y = y + 1;
+        }
     }
 }
 
@@ -530,7 +953,8 @@ pub fn render_bsp_face(
     if ti.miptex >= bsp.textures.len() {
         return;
     }
-    let tex = &bsp.textures[ti.miptex];
+    let anim_tex_idx = bsp.animated_texture_idx(ti.miptex, cam.time);
+    let tex = &bsp.textures[anim_tex_idx];
 
     let mut raw: [ClipVert; MAX_POLY_VERTS] = [
         ClipVert::zero(), ClipVert::zero(), ClipVert::zero(), ClipVert::zero(),
@@ -596,22 +1020,51 @@ pub fn render_bsp_face(
         ScreenVert::zero(), ScreenVert::zero(), ScreenVert::zero(), ScreenVert::zero(),
         ScreenVert::zero(), ScreenVert::zero(), ScreenVert::zero(), ScreenVert::zero(),
     ];
+    let mut min_sx = 1.0e9f32;
+    let mut max_sx = -1.0e9f32;
+    let mut min_sy = 1.0e9f32;
+    let mut max_sy = -1.0e9f32;
     let mut k: usize = 0;
     while k < clen {
-        projected[k] = project_vert(&clipped[k], cam);
+        let pv = project_vert(&clipped[k], cam);
+        if pv.sx < min_sx {
+            min_sx = pv.sx;
+        }
+        if pv.sx > max_sx {
+            max_sx = pv.sx;
+        }
+        if pv.sy < min_sy {
+            min_sy = pv.sy;
+        }
+        if pv.sy > max_sy {
+            max_sy = pv.sy;
+        }
+        projected[k] = pv;
         k = k + 1;
     }
+
+    // Fast 2D screen-bounds reject before baking lightmap or rasterizing.
+    if max_sx < 0.0 || min_sx >= (video.width as f32) || max_sy < 0.0 || min_sy >= (cam.view_h as f32) {
+        return;
+    }
+
+    let is_sky = tex.is_sky;
+    let is_special = is_sky || tex.is_turb || ((ti.flags & TEX_SPECIAL) != 0);
+    let lm = if is_special {
+        BakedLightmap::uniform_level(0)
+    } else {
+        bake_face_lightmap(bsp, face, model_offset, styles, dlights, cam.fullbright)
+    };
 
     let mut tri: usize = 1;
     while tri + 1 < clen {
         rasterize_bsp_triangle(
             video,
             cam,
-            bsp,
-            face,
             tex,
-            styles,
-            dlights,
+            &lm,
+            is_sky,
+            is_special,
             &projected[0],
             &projected[tri],
             &projected[tri + 1],
@@ -621,12 +1074,26 @@ pub fn render_bsp_face(
     stats.bsp_faces_drawn = stats.bsp_faces_drawn + 1;
 }
 
-pub fn render_bsp_world(
+fn aabb_in_front_of_camera(cam: &CameraView, mins: [f32; 3], maxs: [f32; 3]) -> bool {
+    if maxs[0] <= mins[0] && maxs[1] <= mins[1] && maxs[2] <= mins[2] {
+        return true;
+    }
+    let far_x = if cam.forward[0] >= 0.0 { maxs[0] } else { mins[0] };
+    let far_y = if cam.forward[1] >= 0.0 { maxs[1] } else { mins[1] };
+    let far_z = if cam.forward[2] >= 0.0 { maxs[2] } else { mins[2] };
+    let z = (far_x - cam.origin[0]) * cam.forward[0]
+        + (far_y - cam.origin[1]) * cam.forward[1]
+        + (far_z - cam.origin[2]) * cam.forward[2];
+    z >= NEAR_CLIP_Z
+}
+
+pub fn render_bsp_world_with_scratch(
     video: &mut Video,
     cam: &CameraView,
     bsp: &BspModel,
     styles: &LightStyleTable,
     dlights: &[DLight],
+    drawn: &mut Vec<u8>,
     stats: &mut RenderStats,
 ) {
     if bsp.faces.is_empty() {
@@ -634,10 +1101,80 @@ pub fn render_bsp_world(
     }
     let view_leaf = bsp.point_in_leaf(cam.origin);
     let pvs = bsp.leaf_pvs(view_leaf);
-    let mut drawn: Vec<u8> = Vec::new();
-    drawn.resize(bsp.faces.len(), 0u8);
+    if drawn.len() != bsp.faces.len() {
+        drawn.resize(bsp.faces.len(), 0u8);
+    }
+    drawn.fill(0u8);
 
-    // Traverse visible leaves in PVS and draw their marksurfaces.
+    // Front-to-back BSP tree traversal maximizes early-Z rejection on occluded geometry.
+    if !bsp.nodes.is_empty() && !bsp.submodels.is_empty() {
+        let mut stack = [0i32; 128];
+        let mut sp: usize = 1;
+        stack[0] = bsp.submodels[0].headnode[0];
+
+        while sp > 0 {
+            sp = sp - 1;
+            let node_id = stack[sp];
+            if node_id < 0 {
+                let leaf_idx = (!node_id) as usize;
+                if leaf_idx > 0
+                    && leaf_idx < bsp.leafs.len()
+                    && BspModel::pvs_leaf_visible(&pvs, leaf_idx)
+                {
+                    let leaf = &bsp.leafs[leaf_idx];
+                    if !aabb_in_front_of_camera(cam, leaf.mins, leaf.maxs) {
+                        continue;
+                    }
+                    let mut m: usize = 0;
+                    while m < leaf.nummarksurfaces {
+                        let ms_idx = leaf.firstmarksurface + m;
+                        if ms_idx < bsp.marksurfaces.len() {
+                            let fidx = bsp.marksurfaces[ms_idx] as usize;
+                            if fidx < drawn.len() && drawn[fidx] == 0 {
+                                drawn[fidx] = 1;
+                                render_bsp_face(
+                                    video,
+                                    cam,
+                                    bsp,
+                                    fidx,
+                                    [0.0, 0.0, 0.0],
+                                    styles,
+                                    dlights,
+                                    stats,
+                                );
+                            }
+                        }
+                        m = m + 1;
+                    }
+                }
+            } else {
+                let ni = node_id as usize;
+                if ni >= bsp.nodes.len() {
+                    continue;
+                }
+                let node = &bsp.nodes[ni];
+                if !aabb_in_front_of_camera(cam, node.mins, node.maxs) {
+                    continue;
+                }
+                let dist = if node.planenum < bsp.planes.len() {
+                    bsp.planes[node.planenum].dot_point(cam.origin)
+                } else {
+                    0.0
+                };
+                let near_side: usize = if dist >= 0.0 { 0 } else { 1 };
+                let far_side: usize = 1 - near_side;
+                if sp + 2 <= stack.len() {
+                    // Push far child first so near child pops and renders first.
+                    stack[sp] = node.children[far_side] as i32;
+                    stack[sp + 1] = node.children[near_side] as i32;
+                    sp = sp + 2;
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback linear leaf traversal for minimal node-less BSPs.
     let mut leaf_idx: usize = 1;
     while leaf_idx < bsp.leafs.len() {
         if BspModel::pvs_leaf_visible(&pvs, leaf_idx) {
@@ -666,6 +1203,18 @@ pub fn render_bsp_world(
         }
         leaf_idx = leaf_idx + 1;
     }
+}
+
+pub fn render_bsp_world(
+    video: &mut Video,
+    cam: &CameraView,
+    bsp: &BspModel,
+    styles: &LightStyleTable,
+    dlights: &[DLight],
+    stats: &mut RenderStats,
+) {
+    let mut drawn: Vec<u8> = Vec::new();
+    render_bsp_world_with_scratch(video, cam, bsp, styles, dlights, &mut drawn, stats);
 }
 
 pub fn render_bsp_submodel(
@@ -816,6 +1365,108 @@ pub fn render_mdl_entity(
     }
 }
 
+fn draw_mdl_span(
+    video: &mut Video,
+    skin: &[u8],
+    sw: usize,
+    sh: usize,
+    y: i32,
+    left: &ScreenVert,
+    right: &ScreenVert,
+) {
+    let (l, r) = if left.sx <= right.sx {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let dx = r.sx - l.sx;
+    if dx < 0.0001 || sw == 0 || sh == 0 {
+        return;
+    }
+    let w = video.width as i32;
+    let x0 = clamp_i32((l.sx - 0.5).ceil() as i32, 0, w);
+    let x1 = clamp_i32((r.sx - 0.5).ceil() as i32, 0, w);
+    if x0 >= x1 {
+        return;
+    }
+
+    let row_ofs = (y as usize) * video.width;
+    let inv_dx = 1.0 / dx;
+    let d_iz = (r.inv_z - l.inv_z) * inv_dx;
+    let d_uz = (r.u_over_z - l.u_over_z) * inv_dx;
+    let d_vz = (r.v_over_z - l.v_over_z) * inv_dx;
+    let d_lz = (r.l_over_z - l.l_over_z) * inv_dx;
+    let prestep = ((x0 as f32) + 0.5) - l.sx;
+
+    let mut cur_iz = l.inv_z + d_iz * prestep;
+    let mut cur_uz = l.u_over_z + d_uz * prestep;
+    let mut cur_vz = l.v_over_z + d_vz * prestep;
+    let mut cur_lz = l.l_over_z + d_lz * prestep;
+    let mut z0 = if cur_iz > 0.000001 { 1.0 / cur_iz } else { 1.0 };
+    let mut u0 = cur_uz * z0;
+    let mut v0 = cur_vz * z0;
+    let mut l0 = cur_lz * z0;
+
+    let max_u = (sw - 1) as f32;
+    let max_v = (sh - 1) as f32;
+    let has_cmap = video.colormap.len() >= 16384;
+
+    let mut x = x0;
+    while x < x1 {
+        let rem = x1 - x;
+        let step_n = if rem > SPAN_STEP { SPAN_STEP } else { rem };
+        let step_f = step_n as f32;
+        let end_iz = cur_iz + d_iz * step_f;
+        let end_uz = cur_uz + d_uz * step_f;
+        let end_vz = cur_vz + d_vz * step_f;
+        let end_lz = cur_lz + d_lz * step_f;
+        let z1 = if end_iz > 0.000001 { 1.0 / end_iz } else { z0 };
+        let u1 = end_uz * z1;
+        let v1 = end_vz * z1;
+        let l1 = end_lz * z1;
+        let inv_step = 1.0 / step_f;
+        let du = (u1 - u0) * inv_step;
+        let dv = (v1 - v0) * inv_step;
+        let dl = (l1 - l0) * inv_step;
+
+        let mut iz = cur_iz;
+        let mut u = u0;
+        let mut v = v0;
+        let mut lv = l0;
+        let mut k: i32 = 0;
+        while k < step_n {
+            let idx = row_ofs + ((x + k) as usize);
+            if iz > video.zbuf[idx] {
+                video.zbuf[idx] = iz;
+                let iu = clamp_f32(u, 0.0, max_u) as usize;
+                let iv = clamp_f32(v, 0.0, max_v) as usize;
+                let lvl = clamp_f32(lv, 0.0, 63.0) as usize;
+                let texel = skin[iv * sw + iu];
+                video.frame[idx] = if has_cmap {
+                    video.colormap[(lvl << 8) + (texel as usize)]
+                } else {
+                    video.shade_color(texel, lvl)
+                };
+            }
+            iz = iz + d_iz;
+            u = u + du;
+            v = v + dv;
+            lv = lv + dl;
+            k = k + 1;
+        }
+
+        cur_iz = end_iz;
+        cur_uz = end_uz;
+        cur_vz = end_vz;
+        cur_lz = end_lz;
+        z0 = z1;
+        u0 = u1;
+        v0 = v1;
+        l0 = l1;
+        x = x + step_n;
+    }
+}
+
 fn rasterize_mdl_triangle(
     video: &mut Video,
     cam: &CameraView,
@@ -826,59 +1477,68 @@ fn rasterize_mdl_triangle(
     v1: &ScreenVert,
     v2: &ScreenVert,
 ) {
-    let w = video.width as i32;
     let h = cam.view_h as i32;
-    let min_x = clamp_i32(v0.sx.min(v1.sx).min(v2.sx).floor() as i32, 0, w - 1);
-    let max_x = clamp_i32(v0.sx.max(v1.sx).max(v2.sx).ceil() as i32, 0, w - 1);
-    let min_y = clamp_i32(v0.sy.min(v1.sy).min(v2.sy).floor() as i32, 0, h - 1);
-    let max_y = clamp_i32(v0.sy.max(v1.sy).max(v2.sy).ceil() as i32, 0, h - 1);
-    if min_x > max_x || min_y > max_y {
+    if h <= 0 || video.width == 0 {
         return;
     }
-    let area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-    if area.abs() < 0.0001 {
-        return;
+    let mut a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    if b.sy < a.sy {
+        let tmp = a;
+        a = b;
+        b = tmp;
     }
-    let inv_area = 1.0 / area;
+    if c.sy < b.sy {
+        let tmp = b;
+        b = c;
+        c = tmp;
+    }
+    if b.sy < a.sy {
+        let tmp = a;
+        a = b;
+        b = tmp;
+    }
 
-    let mut y = min_y;
-    while y <= max_y {
-        let py = (y as f32) + 0.5;
-        let row_ofs = (y as usize) * video.width;
-        let mut x = min_x;
-        while x <= max_x {
-            let px = (x as f32) + 0.5;
-            let w0 = ((v1.sx - px) * (v2.sy - py) - (v1.sy - py) * (v2.sx - px)) * inv_area;
-            let w1 = ((v2.sx - px) * (v0.sy - py) - (v2.sy - py) * (v0.sx - px)) * inv_area;
-            let w2 = 1.0 - w0 - w1;
-            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                let inv_z = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z;
-                let idx = row_ofs + (x as usize);
-                if inv_z > video.zbuf[idx] {
-                    video.zbuf[idx] = inv_z;
-                    let z = 1.0 / inv_z;
-                    let u = clamp_f32(
-                        (w0 * v0.u_over_z + w1 * v1.u_over_z + w2 * v2.u_over_z) * z,
-                        0.0,
-                        (sw - 1) as f32,
-                    ) as usize;
-                    let v = clamp_f32(
-                        (w0 * v0.v_over_z + w1 * v1.v_over_z + w2 * v2.v_over_z) * z,
-                        0.0,
-                        (sh - 1) as f32,
-                    ) as usize;
-                    let lvl = clamp_f32(
-                        (w0 * v0.l_over_z + w1 * v1.l_over_z + w2 * v2.l_over_z) * z,
-                        0.0,
-                        63.0,
-                    ) as usize;
-                    let texel = skin[v * sw + u];
-                    video.frame[idx] = video.shade_color(texel, lvl);
-                }
-            }
-            x = x + 1;
+    let total_h = c.sy - a.sy;
+    if total_h < 0.001 || c.sy < 0.0 || a.sy >= (h as f32) {
+        return;
+    }
+
+    let upper_h = b.sy - a.sy;
+    if upper_h > 0.0001 {
+        let y0 = clamp_i32((a.sy - 0.5).ceil() as i32, 0, h);
+        let y1 = clamp_i32((b.sy - 0.5).ceil() as i32, 0, h);
+        let inv_total = 1.0 / total_h;
+        let inv_upper = 1.0 / upper_h;
+        let mut y = y0;
+        while y < y1 {
+            let py = (y as f32) + 0.5;
+            let t_long = clamp_f32((py - a.sy) * inv_total, 0.0, 1.0);
+            let t_short = clamp_f32((py - a.sy) * inv_upper, 0.0, 1.0);
+            let e_long = lerp_screen_vert(a, c, t_long);
+            let e_short = lerp_screen_vert(a, b, t_short);
+            draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short);
+            y = y + 1;
         }
-        y = y + 1;
+    }
+
+    let lower_h = c.sy - b.sy;
+    if lower_h > 0.0001 {
+        let y0 = clamp_i32((b.sy - 0.5).ceil() as i32, 0, h);
+        let y1 = clamp_i32((c.sy - 0.5).ceil() as i32, 0, h);
+        let inv_total = 1.0 / total_h;
+        let inv_lower = 1.0 / lower_h;
+        let mut y = y0;
+        while y < y1 {
+            let py = (y as f32) + 0.5;
+            let t_long = clamp_f32((py - a.sy) * inv_total, 0.0, 1.0);
+            let t_short = clamp_f32((py - b.sy) * inv_lower, 0.0, 1.0);
+            let e_long = lerp_screen_vert(a, c, t_long);
+            let e_short = lerp_screen_vert(b, c, t_short);
+            draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short);
+            y = y + 1;
+        }
     }
 }
 

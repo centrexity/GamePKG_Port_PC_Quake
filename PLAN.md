@@ -179,13 +179,43 @@ Rationale:
     and backtick stats overlay.
   - Upgraded `dev/src/main.rs` (`quake-dev`) headless CLI (`--pak0`, `--pak1`,
     `--scale`, `--map`, `--demo`, `--frames`, `--framehash`, `--frametimes`).
-  - Verified: 19 `dev/` unit/integration tests pass (`cargo test --release`),
+- [x] **Milestone 7 — Upstream id Tech 2 Exactness & Hot-Path Optimization Pass**
+  - **Exactness parity (`WinQuake` differential pass):**
+    - `bsp.rs`: `+0..+9` animated wall texture sequences cycling at authentic 5 Hz,
+      plus power-of-two UV bitmask metadata (`w_mask`, `h_mask`, `is_pot`).
+    - `physics.rs`: Real BSP submodel clipnode hull tracing (`trace_submodel_hull`
+      with `root_head` backoff matching `SV_ClipMoveToEntity` / `SV_RecursiveHullCheck`),
+      live BSP passed into all trigger/impact/think QuakeC callbacks, and authentic
+      `MOVETYPE_PUSH` entity `ltime` scheduling with clamped `movetime` matching
+      `SV_Physics_Pusher`.
+    - `progs.rs`: `PF_setmodel("*N")` auto-populating brush submodel `mins`/`maxs`/`size`,
+      `SPAWNFLAG_NOT_EASY`/`NOT_MEDIUM`/`NOT_HARD`/`NOT_DEATHMATCH` filtering with
+      live BSP during `spawn_entities_from_bsp_text_with_bsp`, zero-allocation
+      `OP_EQ_S`/`OP_NE_S`/`OP_NOT_S`, and `OP_DONE`/`OP_RETURN` return-slot parity.
+    - `world.rs`: Aligned `*1..*N` precache table with `ModelCache`, and authentic
+      `CL_RelinkEntities` smooth origin + shortest-angle interpolation with 100-unit
+      teleport snap and `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`/`EF_MUZZLEFLASH` dynamic lights.
+  - **Hot-path optimizations:**
+    - `render.rs`: Front-to-back BSP tree traversal with conservative behind-camera
+      AABB culling and zero-alloc `drawn_faces_scratch`, per-face pre-baked
+      lightmaps (`BakedLightmap` folding 4 styles + projected dlights once per face),
+      256-entry `TURB_SIN` lookup table for water/lava warp, `y`-sorted scanline
+      edge-walking with authentic Quake 16-pixel affine span subdivision (`D_DrawSpans16`),
+      and power-of-two bitmask texture wrapping for BSP & MDL triangles.
+    - `sound.rs`: Zero-allocation stack PCM chunk submission, slice `.fill(0.0)`
+      buffer clearing, and fast phase-only advance for silent/out-of-range channels.
+  - **Verified:** 25/25 `dev/` unit, exactness & benchmark tests pass (`cargo test --release`),
     and `gamepkg pack` / `gamepkg verify` / `gamepkg install` /
     `gamepkg build com.gamepkg.quake --optimized` all pass cleanly.
+    - Headless release benchmark (`milestone7_exact_opt`, synthetic lit BSP+dlight+water+MDL+SPR+particles):
+      - `1x` (`320x200`): `~493 us` 3D + `~16 us` SIMD RGBA8 (`~0.51 ms` total)
+      - `2x` (`640x400`): `~1,868 us` 3D + `~65 us` SIMD RGBA8 (`~1.93 ms` total)
+      - `4x` (`1280x800`): `~7,027 us` 3D + `~296 us` SIMD RGBA8 (`~7.32 ms` total)
+      - `48 kHz` SIMD audio (4 spatial channels, 800 stereo frames): `~10 us`
   - Pending manual qualification outside CI: interactive playthrough against
     real user-supplied retail/shareware `PAK0.PAK` / `PAK1.PAK`, physical
     Vulkan desktop frame-time/audio/controller testing, and real LAN/WAN UDP
     interoperability against upstream WinQuake/QuakeSpasm.
-- [ ] **Future (Phase 7, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
+- [ ] **Future (Phase 8, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
   - Hardware Vulkan pipelines compiled from signed Slang shaders with depth + MSAA
     once qualified on a physical Vulkan desktop.

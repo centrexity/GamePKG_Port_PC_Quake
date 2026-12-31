@@ -76,4 +76,5 @@ mod dev_tests {
     pub mod milestone4;
     pub mod milestone5;
     pub mod milestone6;
+    pub mod milestone7_exact_opt;
 }

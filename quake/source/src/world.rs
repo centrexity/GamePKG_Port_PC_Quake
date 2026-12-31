@@ -43,8 +43,8 @@ use crate::protocol::{
 };
 use crate::qmath::{clamp_f32, clamp_i32, format_i32, vec3_add, vec3_ma};
 use crate::render::{
-    render_bsp_submodel, render_bsp_world, render_mdl_entity, render_particles, render_spr_entity,
-    CameraView, DLight, LightStyleTable, Particle, RenderStats, MAX_LIGHTSTYLES,
+    render_bsp_submodel, render_bsp_world_with_scratch, render_mdl_entity, render_particles,
+    render_spr_entity, CameraView, DLight, LightStyleTable, Particle, RenderStats, MAX_LIGHTSTYLES,
 };
 use crate::spr::SprModel;
 use crate::video::{PaletteShift, Video, BASE_H, BASE_W};
@@ -53,6 +53,11 @@ use crate::wad::GfxCache;
 pub const MAX_CL_ENTITIES: usize = 600;
 pub const MAX_MODELS: usize = 256;
 pub const MAX_SOUNDS: usize = 256;
+
+pub const EF_BRIGHTFIELD: u8 = 1;
+pub const EF_MUZZLEFLASH: u8 = 2;
+pub const EF_BRIGHTLIGHT: u8 = 4;
+pub const EF_DIMLIGHT: u8 = 8;
 
 pub enum CachedModel {
     EMPTY,
@@ -182,6 +187,8 @@ pub struct QuakeWorld {
     pub pending_sounds: Vec<PendingSoundTrigger>,
     pub pending_stuffed_cmds: Vec<String>,
     pub last_render_stats: RenderStats,
+    pub drawn_faces_scratch: Vec<u8>,
+    pub frame_dlights: Vec<DLight>,
 }
 
 impl QuakeWorld {
@@ -237,6 +244,8 @@ impl QuakeWorld {
             pending_sounds: Vec::new(),
             pending_stuffed_cmds: Vec::new(),
             last_render_stats: RenderStats::zero(),
+            drawn_faces_scratch: Vec::new(),
+            frame_dlights: Vec::new(),
         }
     }
 
@@ -247,6 +256,7 @@ impl QuakeWorld {
         self.demo.finished = false;
         self.signon = 0;
         self.dlights.clear();
+        self.frame_dlights.clear();
         self.particles.clear();
         self.static_entities.clear();
         let mut i: usize = 0;
@@ -316,6 +326,13 @@ impl QuakeWorld {
         self.fx = BuiltinEffects::new();
         self.fx.precached_models.push(String::new());
         self.fx.precached_models.push(bsp_path.clone());
+        let mut sm_fx: usize = 1;
+        while sm_fx < bsp.submodels.len() {
+            let mut sname = String::from("*");
+            sname.push_str(&format_i32(sm_fx as i32));
+            self.fx.precached_models.push(sname);
+            sm_fx = sm_fx + 1;
+        }
         self.fx.precached_sounds.push(String::new());
         self.sync_cvars_into_fx(cvars);
 
@@ -332,8 +349,16 @@ impl QuakeWorld {
         let ent_text = bsp.entities_text.clone();
         self.world_bsp = Some(bsp);
 
-        // Spawn BSP entities via QuakeC classname functions.
-        let _ = self.vm.spawn_entities_from_bsp_text(&ent_text, &mut self.fx);
+        // Spawn BSP entities via QuakeC classname functions with skill/deathmatch filtering and live BSP.
+        let skill = clamp_i32(cvars.get_value("skill") as i32, 0, 3);
+        let dm = cvars.get_value("deathmatch") != 0.0;
+        let _ = self.vm.spawn_entities_from_bsp_text_with_bsp(
+            &ent_text,
+            &mut self.fx,
+            self.world_bsp.as_ref(),
+            skill,
+            dm,
+        );
         self.drain_fx(pak, con);
 
         // Initialize player edict (edict #1) at info_player_start if present.
@@ -781,8 +806,101 @@ impl QuakeWorld {
             self.parse_server_message(&pkt_bytes, pak, con);
             guard = guard + 1;
         }
+        self.relink_entities();
         self.update_client_effects(dt);
         self.demo.active
+    }
+
+    // Authentic WinQuake CL_RelinkEntities: smooth origin & shortest-angle interpolation
+    // between server packet timestamps with 100-unit teleport snap and entity EF_* dlights.
+    pub fn relink_entities(&mut self) {
+        let dt_msg = self.cl_mtime[0] - self.cl_mtime[1];
+        let frac = if dt_msg > 0.0001 {
+            clamp_f32((self.cl_time - self.cl_mtime[1]) / dt_msg, 0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let mut ei: usize = 1;
+        while ei < self.entities.len() {
+            if !self.entities[ei].active {
+                ei = ei + 1;
+                continue;
+            }
+            if !self.server_active && self.entities[ei].msgtime != self.cl_mtime[0] {
+                self.entities[ei].active = false;
+                ei = ei + 1;
+                continue;
+            }
+            let ce = &mut self.entities[ei];
+            let dx = ce.msg_origins[0][0] - ce.msg_origins[1][0];
+            let dy = ce.msg_origins[0][1] - ce.msg_origins[1][1];
+            let dz = ce.msg_origins[0][2] - ce.msg_origins[1][2];
+            if dx.abs() > 100.0 || dy.abs() > 100.0 || dz.abs() > 100.0 {
+                // Teleport snap (WinQuake cl_main.c: delta > 100 disables interpolation).
+                ce.origin = ce.msg_origins[0];
+                ce.angles = ce.msg_angles[0];
+            } else {
+                ce.origin[0] = ce.msg_origins[1][0] + frac * dx;
+                ce.origin[1] = ce.msg_origins[1][1] + frac * dy;
+                ce.origin[2] = ce.msg_origins[1][2] + frac * dz;
+                let mut axis: usize = 0;
+                while axis < 3 {
+                    let mut da = ce.msg_angles[0][axis] - ce.msg_angles[1][axis];
+                    if da > 180.0 {
+                        da = da - 360.0;
+                    } else if da < -180.0 {
+                        da = da + 360.0;
+                    }
+                    ce.angles[axis] = ce.msg_angles[1][axis] + frac * da;
+                    axis = axis + 1;
+                }
+            }
+            ei = ei + 1;
+        }
+        self.rebuild_frame_dlights();
+    }
+
+    pub fn rebuild_frame_dlights(&mut self) {
+        self.frame_dlights.clear();
+        let mut i: usize = 0;
+        while i < self.dlights.len() {
+            let dl = &self.dlights[i];
+            self.frame_dlights.push(DLight {
+                origin: dl.origin,
+                radius: dl.radius,
+                die: dl.die,
+            });
+            i = i + 1;
+        }
+        let mut ei: usize = 1;
+        while ei < self.entities.len() {
+            let ce = &self.entities[ei];
+            if ce.active && ce.effects != 0 {
+                if (ce.effects & EF_BRIGHTLIGHT) != 0 {
+                    self.frame_dlights.push(DLight {
+                        origin: [ce.origin[0], ce.origin[1], ce.origin[2] + 16.0],
+                        radius: 400.0,
+                        die: self.cl_time + 0.01,
+                    });
+                }
+                if (ce.effects & EF_DIMLIGHT) != 0 {
+                    self.frame_dlights.push(DLight {
+                        origin: ce.origin,
+                        radius: 200.0,
+                        die: self.cl_time + 0.01,
+                    });
+                }
+                if (ce.effects & EF_MUZZLEFLASH) != 0 {
+                    self.frame_dlights.push(DLight {
+                        origin: [ce.origin[0], ce.origin[1], ce.origin[2] + 16.0],
+                        radius: 200.0,
+                        die: self.cl_time + 0.01,
+                    });
+                }
+            }
+            ei = ei + 1;
+        }
     }
 
     // Parse a full Quake Protocol v15 server message payload (network or .dem).
@@ -1205,6 +1323,7 @@ impl QuakeWorld {
 
         let mut stats = RenderStats::zero();
         video.clear_zbuf();
+        self.rebuild_frame_dlights();
 
         if let Some(bsp) = &self.world_bsp {
             // Underwater palette tint.
@@ -1253,7 +1372,15 @@ impl QuakeWorld {
                 video.shift = PaletteShift::none();
             }
 
-            render_bsp_world(video, &cam, bsp, &self.lightstyles, &self.dlights, &mut stats);
+            render_bsp_world_with_scratch(
+                video,
+                &cam,
+                bsp,
+                &self.lightstyles,
+                &self.frame_dlights,
+                &mut self.drawn_faces_scratch,
+                &mut stats,
+            );
 
             // Render static entities.
             let mut si: usize = 0;
@@ -1286,7 +1413,7 @@ impl QuakeWorld {
                                 *sub,
                                 st.origin,
                                 &self.lightstyles,
-                                &self.dlights,
+                                &self.frame_dlights,
                                 &mut stats,
                             );
                         }
@@ -1328,7 +1455,7 @@ impl QuakeWorld {
                                     *sub,
                                     ce.origin,
                                     &self.lightstyles,
-                                    &self.dlights,
+                                    &self.frame_dlights,
                                     &mut stats,
                                 );
                             }

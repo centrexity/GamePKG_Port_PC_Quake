@@ -1015,11 +1015,23 @@ impl ProgsVm {
         false
     }
 
-    // Parse BSP lump 0 entity text and spawn entities via their classname functions.
     pub fn spawn_entities_from_bsp_text(
         &mut self,
         ent_text: &str,
         fx: &mut BuiltinEffects,
+    ) -> usize {
+        self.spawn_entities_from_bsp_text_with_bsp(ent_text, fx, None, 1, false)
+    }
+
+    // Parse BSP lump 0 entity text, filter by Quake skill/deathmatch spawnflags,
+    // and spawn entities via their classname functions with live BSP collision.
+    pub fn spawn_entities_from_bsp_text_with_bsp(
+        &mut self,
+        ent_text: &str,
+        fx: &mut BuiltinEffects,
+        bsp: Option<&BspModel>,
+        skill: i32,
+        deathmatch: bool,
     ) -> usize {
         let bytes = ent_text.as_bytes();
         let mut pos: usize = 0;
@@ -1066,15 +1078,61 @@ impl ProgsVm {
                 }
             }
 
+            // Authentic WinQuake ED_LoadFromFile spawnflag difficulty/deathmatch filtering.
+            if ent_idx != 0 {
+                let sf = self.edicts[ent_idx].get_f32(EV_SPAWNFLAGS) as i32;
+                let inhibit = if deathmatch {
+                    (sf & 2048) != 0
+                } else if skill == 0 {
+                    (sf & 256) != 0
+                } else if skill == 1 {
+                    (sf & 512) != 0
+                } else {
+                    (sf & 1024) != 0
+                };
+                if inhibit {
+                    self.free_edict(ent_idx, 0.0);
+                    continue;
+                }
+            }
+
             if !classname.is_empty() {
                 if let Some(func_idx) = self.find_function(&classname) {
                     self.set_global_i32(GL_SELF, ent_idx as i32);
-                    let _ = self.execute_program(func_idx, fx);
+                    let _ = self.execute_program_with_bsp(func_idx, fx, bsp);
                 }
             }
             spawned = spawned + 1;
         }
         spawned
+    }
+
+    pub fn strings_eq_at(&self, ofs_a: i32, ofs_b: i32) -> bool {
+        if ofs_a == ofs_b {
+            return true;
+        }
+        let mut ia = if ofs_a > 0 { ofs_a as usize } else { self.strings.len() };
+        let mut ib = if ofs_b > 0 { ofs_b as usize } else { self.strings.len() };
+        loop {
+            let ca = if ia < self.strings.len() { self.strings[ia] } else { 0 };
+            let cb = if ib < self.strings.len() { self.strings[ib] } else { 0 };
+            if ca != cb {
+                return false;
+            }
+            if ca == 0 {
+                return true;
+            }
+            ia = ia + 1;
+            ib = ib + 1;
+        }
+    }
+
+    pub fn string_is_empty_at(&self, ofs: i32) -> bool {
+        if ofs <= 0 {
+            return true;
+        }
+        let idx = ofs as usize;
+        idx >= self.strings.len() || self.strings[idx] == 0
     }
 
     fn enter_function(&mut self, func_idx: usize, return_stmt: usize) -> Option<usize> {
@@ -1192,14 +1250,12 @@ impl ProgsVm {
             self.total_steps = self.total_steps + 1;
 
             if st_op == OP_DONE || st_op == OP_RETURN {
-                if st_op == OP_RETURN {
-                    let v0 = self.get_global_i32(a);
-                    let v1 = self.get_global_i32(a + 1);
-                    let v2 = self.get_global_i32(a + 2);
-                    self.set_global_i32(OFS_RETURN, v0);
-                    self.set_global_i32(OFS_RETURN + 1, v1);
-                    self.set_global_i32(OFS_RETURN + 2, v2);
-                }
+                let v0 = self.get_global_i32(a);
+                let v1 = self.get_global_i32(a + 1);
+                let v2 = self.get_global_i32(a + 2);
+                self.set_global_i32(OFS_RETURN, v0);
+                self.set_global_i32(OFS_RETURN + 1, v1);
+                self.set_global_i32(OFS_RETURN + 2, v2);
                 let ret_stmt = match self.leave_function() {
                     Some(r) => r,
                     None => break,
@@ -1257,9 +1313,8 @@ impl ProgsVm {
                 let eq = va[0] == vb[0] && va[1] == vb[1] && va[2] == vb[2];
                 self.set_global_f32(c, if eq { 1.0 } else { 0.0 });
             } else if st_op == OP_EQ_S {
-                let sa = self.string_at(self.get_global_i32(a));
-                let sb = self.string_at(self.get_global_i32(b));
-                self.set_global_f32(c, if sa == sb { 1.0 } else { 0.0 });
+                let eq = self.strings_eq_at(self.get_global_i32(a), self.get_global_i32(b));
+                self.set_global_f32(c, if eq { 1.0 } else { 0.0 });
             } else if st_op == OP_EQ_E || st_op == OP_EQ_FNC {
                 let eq = self.get_global_i32(a) == self.get_global_i32(b);
                 self.set_global_f32(c, if eq { 1.0 } else { 0.0 });
@@ -1272,9 +1327,8 @@ impl ProgsVm {
                 let ne = va[0] != vb[0] || va[1] != vb[1] || va[2] != vb[2];
                 self.set_global_f32(c, if ne { 1.0 } else { 0.0 });
             } else if st_op == OP_NE_S {
-                let sa = self.string_at(self.get_global_i32(a));
-                let sb = self.string_at(self.get_global_i32(b));
-                self.set_global_f32(c, if sa != sb { 1.0 } else { 0.0 });
+                let ne = !self.strings_eq_at(self.get_global_i32(a), self.get_global_i32(b));
+                self.set_global_f32(c, if ne { 1.0 } else { 0.0 });
             } else if st_op == OP_NE_E || st_op == OP_NE_FNC {
                 let ne = self.get_global_i32(a) != self.get_global_i32(b);
                 self.set_global_f32(c, if ne { 1.0 } else { 0.0 });
@@ -1359,8 +1413,8 @@ impl ProgsVm {
                 let z = va[0] == 0.0 && va[1] == 0.0 && va[2] == 0.0;
                 self.set_global_f32(c, if z { 1.0 } else { 0.0 });
             } else if st_op == OP_NOT_S {
-                let sa = self.string_at(self.get_global_i32(a));
-                self.set_global_f32(c, if sa.is_empty() { 1.0 } else { 0.0 });
+                let z = self.string_is_empty_at(self.get_global_i32(a));
+                self.set_global_f32(c, if z { 1.0 } else { 0.0 });
             } else if st_op == OP_NOT_ENT || st_op == OP_NOT_FNC {
                 let z = self.get_global_i32(a) == 0;
                 self.set_global_f32(c, if z { 1.0 } else { 0.0 });
@@ -1481,6 +1535,39 @@ impl ProgsVm {
                 if ent < self.edicts.len() {
                     self.edicts[ent].set_i32(EV_MODEL, s_ofs);
                     self.edicts[ent].set_f32(EV_MODELINDEX, midx as f32);
+                    // Authentic WinQuake PF_setmodel: apply brush submodel mins/maxs automatically.
+                    let mut mins = [0.0f32, 0.0, 0.0];
+                    let mut maxs = [0.0f32, 0.0, 0.0];
+                    let mb = mname.as_bytes();
+                    if mb.len() >= 2 && mb[0] == b'*' {
+                        let mut sub: usize = 0;
+                        let mut k: usize = 1;
+                        while k < mb.len() && mb[k] >= b'0' && mb[k] <= b'9' {
+                            sub = sub * 10 + ((mb[k] - b'0') as usize);
+                            k = k + 1;
+                        }
+                        if let Some(world_bsp) = bsp {
+                            if sub < world_bsp.submodels.len() {
+                                mins = world_bsp.submodels[sub].mins;
+                                maxs = world_bsp.submodels[sub].maxs;
+                            }
+                        }
+                    }
+                    self.edicts[ent].set_vec3(EV_MINS, mins);
+                    self.edicts[ent].set_vec3(EV_MAXS, maxs);
+                    self.edicts[ent].set_vec3(
+                        EV_SIZE,
+                        [maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]],
+                    );
+                    let org = self.edicts[ent].get_vec3(EV_ORIGIN);
+                    self.edicts[ent].set_vec3(
+                        EV_ABSMIN,
+                        [org[0] + mins[0] - 1.0, org[1] + mins[1] - 1.0, org[2] + mins[2] - 1.0],
+                    );
+                    self.edicts[ent].set_vec3(
+                        EV_ABSMAX,
+                        [org[0] + maxs[0] + 1.0, org[1] + maxs[1] + 1.0, org[2] + maxs[2] + 1.0],
+                    );
                 }
             }
             BuiltinOp::SETSIZE => {
