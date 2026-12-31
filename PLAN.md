@@ -144,12 +144,13 @@ Rationale:
   - Boots into authentic Quake console / title / HUD screen at 1x–4x scale with
     SIMD RGBA8 conversion.
   - Verified: 6 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
-- [ ] **Milestone 2 — BSP v29 + MDL + SPR + Software 3D Renderer**
+- [x] **Milestone 2 — BSP v29 + MDL + SPR + Software 3D Renderer**
   - `bsp.rs`, `mdl.rs`, `spr.rs`, `render.rs`.
   - PVS RLE decompression, BSP frustum culling, lightmaps, sky/water warp,
     perspective-correct Z-buffered rasterization, MDL Gouraud meshes, SPR sprites.
   - Synthetic BSP v29 + MDL + SPR rendering tests in `dev/` (1x–4x scale, depth
     occlusion, PVS visibility, lightmap modulation, sky/water animation).
+  - Verified: 9 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
 - [ ] **Milestone 3 — QuakeC (`progs.dat`) VM + Builtins + Server/Client + Demo Playback**
   - `progs.rs`, `physics.rs`, `protocol.rs`, `world.rs`, `quake.rs`.
   - Full QuakeC v6 bytecode interpreter, builtin table, hull collision/physics,

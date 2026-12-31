@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code, unused_imports, non_camel_case_types)]
 pub mod gamepkg;
 
 pub mod qmath {
@@ -19,6 +19,18 @@ pub mod console {
 pub mod video {
     include!("../../quake/source/src/video.rs");
 }
+pub mod bsp {
+    include!("../../quake/source/src/bsp.rs");
+}
+pub mod mdl {
+    include!("../../quake/source/src/mdl.rs");
+}
+pub mod spr {
+    include!("../../quake/source/src/spr.rs");
+}
+pub mod render {
+    include!("../../quake/source/src/render.rs");
+}
 pub mod overlay {
     include!("../../quake/source/src/overlay.rs");
 }
@@ -29,4 +41,5 @@ pub mod runtime {
 #[cfg(test)]
 mod dev_tests {
     pub mod milestone1;
+    pub mod milestone2;
 }

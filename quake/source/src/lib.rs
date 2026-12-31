@@ -3,12 +3,16 @@
 // 100% safe, dependency-free Rust port using only GamePKG compatibility-layer
 // services. GamePKG injects `mod gamepkg` at build time and invokes `game_main()`.
 
+pub mod bsp;
 pub mod console;
 pub mod cvar;
+pub mod mdl;
 pub mod overlay;
 pub mod pak;
 pub mod qmath;
+pub mod render;
 pub mod runtime;
+pub mod spr;
 pub mod video;
 pub mod wad;
 

@@ -3,6 +3,7 @@
 
 use crate::console::{Console, CON_NOTIFY_LINES};
 use crate::pak::PakFilesystem;
+use crate::qmath::{clamp_f32, clamp_i32};
 use crate::wad::{GfxCache, QPic};
 
 pub const BASE_W: usize = 320;
@@ -306,7 +307,7 @@ impl Video {
     }
 
     pub fn draw_console(&mut self, con: &Console, gfx: &GfxCache, time: f32) {
-        let lines_px = ((con.current_frac * (BASE_H as f32)) as i32).clamp(0, BASE_H as i32);
+        let lines_px = clamp_i32((con.current_frac * (BASE_H as f32)) as i32, 0, BASE_H as i32);
         if lines_px <= 0 {
             // Draw top notify lines while console is closed.
             let mut row: i32 = 0;
@@ -377,7 +378,7 @@ impl Video {
         } else {
             1.0
         };
-        let blend = self.shift.percent.clamp(0.0, 1.0);
+        let blend = clamp_f32(self.shift.percent, 0.0, 1.0);
         let inv_blend = 1.0 - blend;
         let use_transform = (inv_gamma - 1.0).abs() > 0.01 || blend > 0.001;
 
@@ -460,7 +461,7 @@ impl Video {
 }
 
 fn apply_gamma_byte(v: f32, gamma: f32) -> u8 {
-    let clamped = (v / 255.0).clamp(0.0, 1.0);
+    let clamped = clamp_f32(v / 255.0, 0.0, 1.0);
     let adjusted = if (gamma - 1.0).abs() > 0.01 {
         clamped.powf(gamma)
     } else {

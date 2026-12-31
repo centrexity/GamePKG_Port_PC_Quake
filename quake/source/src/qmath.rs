@@ -428,3 +428,35 @@ pub fn fnv1a_32(bytes: &[u8]) -> u32 {
     }
     h
 }
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn wrap_mod_i32(v: i32, m: i32) -> i32 {
+    if m <= 0 {
+        return 0;
+    }
+    let r = v % m;
+    if r < 0 {
+        r + m
+    } else {
+        r
+    }
+}
