@@ -44,9 +44,10 @@ use crate::protocol::{
 };
 use crate::qmath::{clamp_f32, clamp_i32, format_i32, vec3_add, vec3_ma};
 use crate::render::{
-    render_beams, render_bsp_submodel, render_bsp_world_with_pvs, render_mdl_entity_with_scratch,
-    render_particles, render_spr_entity, sample_light_point, sphere_in_frustum, Beam, CameraView,
-    DLight, LightStyleTable, MdlScratch, Particle, RenderStats, MAX_LIGHTSTYLES,
+    render_beams, render_bsp_submodel, render_bsp_world_with_pvs, render_mdl_entity_with_depth,
+    render_mdl_entity_with_scratch, render_particles, render_spr_entity, sample_light_point,
+    sphere_in_frustum, Beam, CameraView, DLight, LightStyleTable, MdlScratch, Particle,
+    RenderStats, MAX_LIGHTSTYLES,
 };
 use crate::spr::SprModel;
 use crate::video::{PaletteShift, Video, BASE_H, BASE_W};
@@ -198,6 +199,8 @@ pub struct QuakeWorld {
     pub draw_viewmodel: bool,
     pub synced_fx_models: usize,
     pub synced_fx_sounds: usize,
+    pub widescreen_aspect: bool,
+    pub synced_cvar_gen: u64,
 }
 
 impl QuakeWorld {
@@ -262,6 +265,8 @@ impl QuakeWorld {
             draw_viewmodel: true,
             synced_fx_models: 0,
             synced_fx_sounds: 0,
+            widescreen_aspect: false,
+            synced_cvar_gen: 0,
         }
     }
 
@@ -353,7 +358,9 @@ impl QuakeWorld {
             sm_fx = sm_fx + 1;
         }
         self.fx.precached_sounds.push(String::new());
+        self.synced_cvar_gen = 0;
         self.sync_cvars_into_fx(cvars);
+        self.synced_cvar_gen = cvars.generation;
 
         self.map_name = String::from(map_name);
         self.level_title = String::from(map_name);
@@ -634,7 +641,10 @@ impl QuakeWorld {
         self.cl_time = self.sv_time;
         self.vm.set_global_f32(GL_TIME, self.sv_time);
         self.vm.set_global_f32(GL_FRAMETIME, step_dt);
-        self.sync_cvars_into_fx(cvars);
+        if self.synced_cvar_gen != cvars.generation {
+            self.sync_cvars_into_fx(cvars);
+            self.synced_cvar_gen = cvars.generation;
+        }
 
         // Apply player button & impulse inputs to edict #1.
         self.vm.edicts[1].set_f32(EV_BUTTON0, if (cmd.buttons & 1) != 0 { 1.0 } else { 0.0 });
@@ -1059,9 +1069,11 @@ impl QuakeWorld {
                     });
                 }
             } else if cmd == SVC_TIME {
-                self.cl_mtime[1] = self.cl_mtime[0];
+                let prev = self.cl_mtime[0];
+                self.cl_mtime[1] = prev;
                 self.cl_mtime[0] = r.read_float();
-                if self.cl_time == 0.0 {
+                if prev == 0.0 || self.signon < 4 {
+                    self.cl_mtime[1] = self.cl_mtime[0];
                     self.cl_time = self.cl_mtime[0];
                 }
             } else if cmd == SVC_PRINT {
@@ -1168,7 +1180,10 @@ impl QuakeWorld {
             } else if cmd == SVC_SETPAUSE {
                 self.paused = r.read_byte() != 0;
             } else if cmd == SVC_SIGNONNUM {
-                self.signon = r.read_byte() as u8;
+                // Authentic WinQuake CL_SignonReply: receiving signon stage 3 finishes
+                // signon and enters SIGNONS (4) so demo/server timing advances at 1.0x.
+                let sn = r.read_byte() as u8;
+                self.signon = if sn >= 3 { 4 } else { sn };
             } else if cmd == SVC_CENTERPRINT {
                 self.centerprint_text = r.read_string();
                 self.centerprint_until = self.cl_time + 2.5;
@@ -1435,12 +1450,18 @@ impl QuakeWorld {
         };
         let cam_org = self.camera_origin();
         let cam_ang = vec3_add(self.viewangles, self.punchangle);
-        let cam = CameraView::build(
+        let pixel_aspect = if self.widescreen_aspect {
+            10.0 / 9.0
+        } else {
+            5.0 / 6.0
+        };
+        let cam = CameraView::build_with_aspect(
             cam_org,
             cam_ang,
             fov,
             video.width,
             view_h,
+            pixel_aspect,
             self.cl_time,
             fullbright,
         );
@@ -1647,15 +1668,17 @@ impl QuakeWorld {
                             cam_org,
                         )
                         .max(0.35);
-                        render_mdl_entity_with_scratch(
+                        let vm_org = [cam_org[0], cam_org[1], cam_org[2] + 2.0];
+                        render_mdl_entity_with_depth(
                             video,
                             &cam,
                             mdl,
-                            cam_org,
+                            vm_org,
                             cam_ang,
                             wframe,
                             0,
                             amb,
+                            1.0,
                             &mut self.mdl_scratch,
                             &mut stats,
                         );

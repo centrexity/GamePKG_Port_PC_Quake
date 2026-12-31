@@ -534,6 +534,9 @@ impl QuakeEngine {
                     self.input.pending_impulse = (parse_f32_simple(&toks[1]) as i32 & 255) as u8;
                 }
             }
+            CmdAction::BF => {
+                self.world.bonus_flash = 0.25;
+            }
             CmdAction::QUIT => {
                 self.quit_requested = true;
             }
@@ -671,16 +674,18 @@ impl QuakeEngine {
         }
 
         // Poll UDP networking and feed any received protocol v15 messages into client.
-        let host = String::from(self.cvars.get_string("hostname"));
-        let cur_map = self.world.map_name.clone();
-        self.qnet.poll(&host, &cur_map);
-        let mut mi: usize = 0;
-        while mi < self.qnet.incoming_messages.len() {
-            let msg = self.qnet.incoming_messages[mi].clone();
-            self.world.parse_server_message(&msg, &self.pak, &mut self.console);
-            mi = mi + 1;
+        if self.qnet.socket.is_some() {
+            let host = String::from(self.cvars.get_string("hostname"));
+            let cur_map = self.world.map_name.clone();
+            self.qnet.poll(&host, &cur_map);
+            let mut mi: usize = 0;
+            while mi < self.qnet.incoming_messages.len() {
+                let msg = self.qnet.incoming_messages[mi].clone();
+                self.world.parse_server_message(&msg, &self.pak, &mut self.console);
+                mi = mi + 1;
+            }
+            self.qnet.incoming_messages.clear();
         }
-        self.qnet.incoming_messages.clear();
 
         // Advance simulation: demo playback OR local single-player server.
         if self.world.demo.active {

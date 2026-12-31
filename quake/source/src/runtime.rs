@@ -310,6 +310,7 @@ pub fn game_main() {
     }
 
     let mut engine = crate::quake::QuakeEngine::init(paks, render_scale as usize);
+    engine.world.widescreen_aspect = widescreen;
     let iw = engine.video.width as u32;
     let ih = engine.video.height as u32;
     let mut rgba: Vec<u8> = Vec::new();

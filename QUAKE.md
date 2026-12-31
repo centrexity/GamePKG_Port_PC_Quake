@@ -76,29 +76,33 @@ Supported GamePKG launch options (CLI or `gamepkg configure-graphics` / GUI):
 ## Verification Status
 
 - **Automated verification (passing):**
-  - `cargo test --release --manifest-path dev/Cargo.toml`: **31 passed, 0 failed**
-    covering PAK/WAD2/LMP/palette/colormap/console/cvar, BSP v29 PVS/lightmaps/sky/water
-    and `+0..+9` 5 Hz animated textures, MDL v6 + SPR v1 + `R_LightPoint` floor lighting +
-    Z-buffered particles & 3D lightning beams, QuakeC `progs.dat` v6 bytecode VM & builtins
-    (`PF_setmodel("*N")` submodel bounds, zero-alloc string ops, `SPAWNFLAG_NOT_*` filtering,
-    live `droptofloor`, `SV_CheckBottom`, `SV_movestep`, `SV_MoveToGoal`, PVS `PF_checkclient`,
-    auto-aim `PF_aim`, `Write*` temp-entity dispatch, and `changelevel` `parm1..16` carry-over),
-    BSP world & `SOLID_BSP` submodel clipnode collision & `sv_phys` (`MOVETYPE_PUSH` `ltime`,
-    rider carrying, and `EV_BLOCKED` revert), Protocol v15 codec & deterministic `.dem`
-    playback (`CL_RelinkEntities` smooth origin + shortest-angle interpolation, 100-unit
-    teleport snap, `EF_*` dlights), keyboard/rebinding/mouse-look/gamepad input, menus,
-    atomic `SAVEGAME_VERSION = 5` scoped saves, WAV parsing + 3D panning + bit-exact SIMD
-    vs scalar 48 kHz mixing, UDP loopback handshake/datagrams + offline `Denied` fallback,
-    end-to-end `QuakeEngine` execution on synthetic fixtures, and 1x/2x/4x frame-time benchmarks
-    (`~0.22 ms` at `320x200`, `~0.74 ms` at `640x400`, `~3.27 ms` at `1280x800`, and
-    `~11 us` per 16.67 ms 48 kHz 4-channel SIMD audio chunk).
+  - `cargo test --release --manifest-path dev/Cargo.toml`: **35 passed, 0 failed**
+    covering PAK/WAD2/LMP/palette/colormap/console/cvar (including `bf` bonus flash and
+    change-tracked cvar sync), BSP v29 PVS/lightmaps/sky/water and `+0..+9` 5 Hz animated
+    textures, authentic 4:3 (`5/6`) and 16:9 (`10/9`) camera projection, MDL v6 + SPR v1 +
+    non-clipping viewmodel depth band + `R_LightPoint` floor lighting + Z-buffered particles
+    & 3D lightning beams, QuakeC `progs.dat` v6 bytecode VM & builtins (`PF_setmodel("*N")`
+    submodel bounds, zero-alloc string ops, `SPAWNFLAG_NOT_*` filtering, live `droptofloor`,
+    `SV_CheckBottom`, `SV_movestep`, `SV_MoveToGoal`, PVS `PF_checkclient`, auto-aim `PF_aim`,
+    `Write*` temp-entity dispatch, and `changelevel` `parm1..16` carry-over), BSP world &
+    `SOLID_BSP` submodel clipnode collision & `sv_phys` (`MOVETYPE_PUSH` `ltime`, rider
+    carrying, and `EV_BLOCKED` revert), Protocol v15 codec & deterministic 1.0× `.dem`
+    playback (`SVC_SIGNONNUM(3) -> 4`, initial `SVC_TIME` snap, `CL_RelinkEntities` smooth
+    origin + shortest-angle interpolation, 100-unit teleport snap, `EF_*` dlights),
+    keyboard/rebinding/mouse-look/gamepad input, menus, atomic `SAVEGAME_VERSION = 5` scoped
+    saves, WAV parsing + 3D panning + bit-exact SIMD vs scalar 48 kHz mixing, UDP loopback
+    handshake/datagrams + offline `Denied` fallback, end-to-end `QuakeEngine` execution on
+    synthetic fixtures, and 1x/2x/4x frame-time benchmarks (`~0.16 ms` at `320x200`,
+    `~0.57 ms` at `640x400`, `~2.65 ms` at `1280x800`, and `~8 us` per 16.67 ms 48 kHz
+    4-channel SIMD audio chunk).
   - Headless verification against official Quake 1.06 Shareware `PAK0.PAK` (kept outside
-    the repository): real `progs.dat`, `gfx.wad`, `start`, `e1m1`, and `demo1.dem`–`demo3.dem`
-    run deterministically at 1x–4x (`1280x800` 4x means: `~6.65 ms` / `150 FPS` on 180-frame
-    `demo1`, `~6.46 ms` / `155 FPS` on `demo2`, `~5.20 ms` / `192 FPS` on `demo3`,
-    `~6.80 ms` / `147 FPS` on `e1m1`, and `~9.16 ms` / `109 FPS` on `start`), with visual
-    frame inspection confirming lightmapped BSPs, dual-layer sky, lava/water warp, MDLs,
-    viewmodel, console, and status bar.
+    the repository): real `progs.dat`, `gfx.wad`, `start`, `e1m1`, and 2,500-frame 1.0×
+    soaks of `demo1.dem` (`e1m3`), `demo2.dem` (`e1m4`), and `demo3.dem` (`e1m6`) run
+    deterministically at 1x–4x (`1280x800` 4x means: `~4.56 ms` / `219 FPS` on 300-frame
+    `demo1`, `~5.67 ms` / `176 FPS` on 180-frame `demo2`, `~6.56 ms` / `152 FPS` on
+    180-frame `demo3`, `~6.89 ms` / `145 FPS` on `e1m1`, and `~9.09 ms` / `110 FPS` on
+    `start`), with visual 4:3 frame inspection confirming lightmapped BSPs, dual-layer sky,
+    lava/water warp, MDLs, non-clipping weapon viewmodel, console, and status bar.
   - Real GamePKG 0.5.x CLI pipeline: `gamepkg pack`, `gamepkg verify` (strict
     AST & portability scanner), `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized`
     (object-import symbol audit + native linking) all pass cleanly.

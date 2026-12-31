@@ -15,11 +15,15 @@ pub struct Cvar {
 
 pub struct CvarRegistry {
     pub vars: Vec<Cvar>,
+    pub generation: u64,
 }
 
 impl CvarRegistry {
     pub fn new() -> CvarRegistry {
-        let mut reg = CvarRegistry { vars: Vec::new() };
+        let mut reg = CvarRegistry {
+            vars: Vec::new(),
+            generation: 1,
+        };
         reg.register("sv_gravity", "800", false, true);
         reg.register("sv_friction", "4", false, true);
         reg.register("sv_stopspeed", "100", false, false);
@@ -87,6 +91,7 @@ impl CvarRegistry {
             archive: archive,
             server: server,
         });
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn find_index(&self, name: &str) -> Option<usize> {
@@ -119,6 +124,7 @@ impl CvarRegistry {
             Some(idx) => {
                 self.vars[idx].string = String::from(value_str);
                 self.vars[idx].value = parse_f32_simple(value_str);
+                self.generation = self.generation.wrapping_add(1);
                 true
             }
             None => false,
@@ -374,6 +380,7 @@ pub enum CmdAction {
     TOGGLEMENU,
     CLEAR,
     VERSION,
+    BF,
     BUTTON_PLUS,
     BUTTON_MINUS,
 }
@@ -474,6 +481,9 @@ pub fn classify_command(name: &str) -> CmdAction {
     }
     if ascii_eq_ignore_case(name, "version") {
         return CmdAction::VERSION;
+    }
+    if ascii_eq_ignore_case(name, "bf") {
+        return CmdAction::BF;
     }
     CmdAction::NONE
 }

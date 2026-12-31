@@ -78,4 +78,5 @@ mod dev_tests {
     pub mod milestone6;
     pub mod milestone7_exact_opt;
     pub mod milestone8_gameplay_fidelity;
+    pub mod milestone9_shareware_accuracy;
 }

@@ -121,6 +121,28 @@ impl CameraView {
         time: f32,
         fullbright: bool,
     ) -> CameraView {
+        CameraView::build_with_aspect(
+            origin,
+            angles,
+            fov_x,
+            width,
+            view_h,
+            5.0 / 6.0,
+            time,
+            fullbright,
+        )
+    }
+
+    pub fn build_with_aspect(
+        origin: [f32; 3],
+        angles: [f32; 3],
+        fov_x: f32,
+        width: usize,
+        view_h: usize,
+        pixel_aspect: f32,
+        time: f32,
+        fullbright: bool,
+    ) -> CameraView {
         let (forward, right, up) = angle_vectors(angles);
         let clamped_fov = if fov_x < 40.0 {
             40.0
@@ -134,8 +156,16 @@ impl CameraView {
         let w = width as f32;
         let h = view_h as f32;
         let proj_x = (w * 0.5) / tan_half;
-        // Quake uses 4:3 visual aspect on 320x200 (pixel aspect 1.2x).
-        let proj_y = proj_x * 1.2 * (h / (w * 0.625)).max(0.25);
+        // Authentic WinQuake R_ViewChanged aspect scaling:
+        // On 320x200 presented at 4:3, each framebuffer pixel is 1.2x taller than wide,
+        // so proj_y = proj_x * (4/3) / (320/200) = proj_x * (5/6).
+        // On 16:9 widescreen, proj_y = proj_x * (16/9) / (320/200) = proj_x * (10/9).
+        let aspect = if pixel_aspect > 0.1 {
+            pixel_aspect
+        } else {
+            5.0 / 6.0
+        };
+        let proj_y = proj_x * aspect;
         let tan_x = if proj_x > 0.001 { (w * 0.5) / proj_x } else { tan_half };
         let tan_y = if proj_y > 0.001 { (h * 0.5) / proj_y } else { tan_half };
 
@@ -2029,13 +2059,43 @@ pub fn render_mdl_entity_with_scratch(
     scratch: &mut MdlScratch,
     stats: &mut RenderStats,
 ) {
-    let rad = if mdl.boundingradius > 32.0 {
-        mdl.boundingradius + 16.0
-    } else {
-        48.0
-    };
-    if !sphere_in_frustum(cam, origin, rad) {
-        return;
+    render_mdl_entity_with_depth(
+        video,
+        cam,
+        mdl,
+        origin,
+        angles,
+        frame_idx,
+        skin_idx,
+        ambient_light,
+        0.0,
+        scratch,
+        stats,
+    );
+}
+
+pub fn render_mdl_entity_with_depth(
+    video: &mut Video,
+    cam: &CameraView,
+    mdl: &MdlModel,
+    origin: [f32; 3],
+    angles: [f32; 3],
+    frame_idx: usize,
+    skin_idx: usize,
+    ambient_light: f32,
+    depth_offset: f32,
+    scratch: &mut MdlScratch,
+    stats: &mut RenderStats,
+) {
+    if depth_offset <= 0.0 {
+        let rad = if mdl.boundingradius > 32.0 {
+            mdl.boundingradius + 16.0
+        } else {
+            48.0
+        };
+        if !sphere_in_frustum(cam, origin, rad) {
+            return;
+        }
     }
     let pose = match mdl.select_pose(frame_idx, cam.time) {
         Some(p) => p,
@@ -2183,6 +2243,7 @@ pub fn render_mdl_entity_with_scratch(
                             p0,
                             p1,
                             p2,
+                            depth_offset,
                         );
                         stats.mdl_tris_drawn = stats.mdl_tris_drawn + 1;
                     }
@@ -2228,6 +2289,7 @@ fn draw_mdl_span(
     y: i32,
     left: &ScreenVert,
     right: &ScreenVert,
+    depth_offset: f32,
 ) {
     let (l, r) = if left.sx <= right.sx {
         (left, right)
@@ -2283,7 +2345,7 @@ fn draw_mdl_span(
         let start_idx = row_ofs + (x as usize);
         let end_idx = start_idx + (step_n as usize);
         let z_span = &mut video.zbuf[start_idx..end_idx];
-        if !span_any_visible(z_span, cur_iz, end_iz) {
+        if !span_any_visible(z_span, cur_iz + depth_offset, end_iz + depth_offset) {
             cur_iz = end_iz;
             cur_uz = end_uz;
             cur_vz = end_vz;
@@ -2314,19 +2376,19 @@ fn draw_mdl_span(
         let dl_fp = (l1_fp - l_fp) / step_n;
 
         let f_span = &mut video.frame[start_idx..end_idx];
-        let mut iz = cur_iz;
+        let mut z_test = cur_iz + depth_offset;
         if has_cmap {
             let cmap = &video.colormap[..16384];
             let mut k: usize = 0;
             while k < z_span.len() {
-                if iz > z_span[k] {
-                    z_span[k] = iz;
+                if z_test > z_span[k] {
+                    z_span[k] = z_test;
                     let iu = clamp_i32(u_fp >> 16, 0, max_ui) as usize;
                     let iv = clamp_i32(v_fp >> 16, 0, max_vi) as usize;
                     let texel = skin[iv * sw + iu] as usize;
                     f_span[k] = cmap[(((l_fp >> 8) as usize) & 0x3f00) + texel];
                 }
-                iz = iz + d_iz;
+                z_test = z_test + d_iz;
                 u_fp = u_fp.wrapping_add(du_fp);
                 v_fp = v_fp.wrapping_add(dv_fp);
                 l_fp = l_fp.wrapping_add(dl_fp);
@@ -2335,14 +2397,14 @@ fn draw_mdl_span(
         } else {
             let mut k: usize = 0;
             while k < z_span.len() {
-                if iz > z_span[k] {
-                    z_span[k] = iz;
+                if z_test > z_span[k] {
+                    z_span[k] = z_test;
                     let iu = clamp_i32(u_fp >> 16, 0, max_ui) as usize;
                     let iv = clamp_i32(v_fp >> 16, 0, max_vi) as usize;
                     let texel = skin[iv * sw + iu];
                     f_span[k] = texel;
                 }
-                iz = iz + d_iz;
+                z_test = z_test + d_iz;
                 u_fp = u_fp.wrapping_add(du_fp);
                 v_fp = v_fp.wrapping_add(dv_fp);
                 k = k + 1;
@@ -2379,6 +2441,7 @@ fn rasterize_mdl_triangle(
     v0: &ScreenVert,
     v1: &ScreenVert,
     v2: &ScreenVert,
+    depth_offset: f32,
 ) {
     let h = cam.view_h as i32;
     if h <= 0 || video.width == 0 {
@@ -2422,7 +2485,7 @@ fn rasterize_mdl_triangle(
             let mut e_short = lerp_screen_vert(a, b, clamp_f32((py0 - a.sy) * inv_upper, 0.0, 1.0));
             let mut y = y0;
             while y < y1 {
-                draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short);
+                draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short, depth_offset);
                 step_screen_vert_mdl(&mut e_long, &d_long);
                 step_screen_vert_mdl(&mut e_short, &d_short);
                 y = y + 1;
@@ -2442,7 +2505,7 @@ fn rasterize_mdl_triangle(
             let mut e_short = lerp_screen_vert(b, c, clamp_f32((py0 - b.sy) * inv_lower, 0.0, 1.0));
             let mut y = y0;
             while y < y1 {
-                draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short);
+                draw_mdl_span(video, skin, sw, sh, y, &e_long, &e_short, depth_offset);
                 step_screen_vert_mdl(&mut e_long, &d_long);
                 step_screen_vert_mdl(&mut e_short, &d_short);
                 y = y + 1;

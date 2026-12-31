@@ -242,14 +242,23 @@ Rationale:
     - **5-plane camera frustum culling (`CameraView`, `aabb_in_frustum`, `sphere_in_frustum`):** Added normalized inward left/right/top/bottom frustum planes on BSP nodes, BSP leaves, brush submodels, MDLs, and sprites.
     - **Entity PVS + frustum culling & vertex caching (`world.rs`, `render.rs`):** Shared single-pass camera PVS across world BSP and static/dynamic entities before `sample_light_point`, added `MdlScratch` vertex-transform cache, 2D screen-space clockwise back-face culling, and 2D screen-bounds rejection (cutting `e1m1` `mdl_tris` from `9,038` to `22`, `start` from `6,009` to `723`, and `demo1` from `4,626` to `637`).
     - **16.16 fixed-point BSP/MDL/sky/turb spans & branchless 4-way unrolled inner loops (`render.rs`, `bsp.rs`):** Precomputed power-of-two `w_shift` and `tex_mask`, switched BSP/MDL/sky/turb span loops to 16.16 fixed-point stepping with endpoint-only bilinear lightmap & sky sampling (`sample_baked_lightmap_f32`, `sky_uv_for_world`), `span_z_classify` (all-occluded skip / partial / branchless 4-way unrolled all-visible path), 32-pixel spans at 2x–4x, incremental scanline edge walking, `18x18` (`MAX_LM_DIM = 18`) authentic lightmap grid with single-style fast baking, and unclipped `all_in` BSP face fast path.
-    - **2D / zbuf / precache hot paths (`video.rs`, `world.rs`):** Added `clear_zbuf_rows(view_h)` skipping the status-bar rows, row-sliced scaled 2D drawing (`draw_fill`, `draw_pic`, `draw_pic_scaled_fullscreen`), and O(new) `synced_fx_models`/`synced_fx_sounds` cursors in `drain_fx`.
-  - **Measured 4x (`1280x800`) speedup on real Shareware `PAK0.PAK` (`dev/target/release/quake-dev`):**
-    - `demo1` (60f `e1m3` -> 180f `e1m3`/`e1m4`/`e1m6`): `21,688 us` -> **`7,188 us`** (60f mean, **3.02x faster**; 180f mean **`6,651 us` / 150 FPS**, steady `render_scene` **`5,897 us` / 170 FPS**)
-    - `demo2` (120f `e1m4`): mean **`6,462 us` (155 FPS)**, p95 `8,355 us`
-    - `demo3` (120f `e1m4`): mean **`5,200 us` (192 FPS)**, p95 `6,906 us`
-    - `map start` (60f): `23,203 us` -> **`9,158 us` (109 FPS, 2.53x faster)**, p95 `9,764 us`
-    - `map e1m1` (60f): `22,579 us` -> **`6,799 us` (147 FPS, 3.32x faster)**, p95 `7,182 us` (`render_scene` **`6,182 us` / 162 FPS**)
-    - Synthetic `milestone7_exact_opt` 4x benchmark: `7,972 us` -> **`3,273 us` (305 FPS, 2.44x faster)** (`1x`: `221 us`, `2x`: `735 us`).
+    - **2D / zbuf / precache / per-frame hot paths (`video.rs`, `world.rs`, `cvar.rs`, `quake.rs`):** Added `clear_zbuf_rows(view_h)` skipping the status-bar rows, row-sliced scaled 2D drawing (`draw_fill`, `draw_pic`, `draw_pic_scaled_fullscreen`), O(new) `synced_fx_models`/`synced_fx_sounds` cursors in `drain_fx`, `CvarRegistry::generation` change-tracked cvar syncing (`synced_cvar_gen`) in `step_server_frame`, and offline `qnet.socket.is_some()` polling guard eliminating per-frame `String` allocations.
+  - **Shareware visual & playback accuracy fixes (`render.rs`, `world.rs`, `cvar.rs`, `quake.rs`, `runtime.rs`):**
+    - **Authentic 4:3 / 16:9 vertical projection (`CameraView::build_with_aspect`):** Fixed inverted `proj_y` to authentic WinQuake `R_ViewChanged` aspect scaling (`proj_y = proj_x * (5/6)` for 4:3 Mode 13h and `proj_x * (10/9)` for `--aspect-ratio 16:9`), eliminating vertical stretch and restoring authentic weapon framing.
+    - **Non-clipping viewmodel depth range (`render_mdl_entity_with_depth`):** Applied `depth_offset = 1.0` to Z-buffer tests/writes only (keeping exact `1.0 / inv_z` perspective UV division and viewmodel self-Z-buffering) plus WinQuake `viewsize 100` vertical offset (`+2.0`) so viewmodels never clip into flush walls.
+    - **Exact 1.0× `.dem` demo playback pacing (`world.rs`):** Fixed `SVC_SIGNONNUM` (`>= 3` transitions to `SIGNONS = 4`, matching `CL_SignonReply`) and initial `SVC_TIME` snapping (`prev == 0.0 || signon < 4`), eliminating 16× demo fast-forwarding and verified across 2,500-frame (~42 s each) soaks of `demo1` (`e1m3`), `demo2` (`e1m4`), and `demo3` (`e1m6`).
+    - **Item pickup bonus flash (`cvar.rs`, `quake.rs`):** Wired QuakeC `stuffcmd("bf\n")` -> `CmdAction::BF` -> golden `bonus_flash`.
+  - **Measured 4x (`1280x800`) performance on real Shareware `PAK0.PAK` (`dev/target/release/quake-dev`):**
+    - `demo1` (60f / 300f `e1m3` at 1.0× pacing): `21,688 us` -> **`4,964 us`** (60f mean, **4.37x faster**; 300f mean **`4,561 us` / 219 FPS**, p95 `6,452 us`, max `8,881 us`)
+    - `demo2` (180f `e1m4` at 1.0× pacing): mean **`5,674 us` (176 FPS)**, p95 `6,614 us`
+    - `demo3` (180f `e1m6` at 1.0× pacing): mean **`6,562 us` (152 FPS)**, p95 `7,115 us`
+    - `map start` (60f): `23,203 us` -> **`9,086 us` (110 FPS, 2.55x faster)**, p95 `9,764 us`
+    - `map e1m1` (60f): `22,579 us` -> **`6,887 us` (145 FPS, 3.28x faster)**, p95 `8,617 us`
+    - Synthetic `milestone7_exact_opt` 4x benchmark: `7,972 us` -> **`2,648 us` (377 FPS, 3.01x faster)** (`1x`: `163 us`, `2x`: `572 us`, 48 kHz SIMD audio: `8 us`).
+  - **Verified:** 35/35 `dev/` unit, exactness, gameplay, accuracy & benchmark tests pass
+    (`cargo test --release`), 0 global `fn`-name collisions across 23 files, and
+    `gamepkg pack` / `gamepkg verify` / `gamepkg install` / `gamepkg build com.gamepkg.quake --optimized`
+    all pass cleanly.
   - Pending manual qualification outside CI: interactive playthrough on a physical
     Vulkan desktop (live window presentation, audio output, mouse/gamepad feel)
     and real LAN/WAN UDP interoperability against upstream WinQuake/QuakeSpasm.
