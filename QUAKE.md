@@ -75,9 +75,24 @@ Supported GamePKG launch options (CLI or `gamepkg configure-graphics` / GUI):
 
 ## Verification Status
 
-See [PLAN.md](PLAN.md) for per-milestone verification results and open items.
-Features are never marked verified until backed by passing tests and a clean
-`gamepkg pack` / `gamepkg verify` / `gamepkg install` / `gamepkg build --optimized`
-run.
+- **Automated verification (passing):**
+  - `cargo test --release --manifest-path dev/Cargo.toml`: **19 passed, 0 failed**
+    covering PAK/WAD2/LMP/palette/colormap/console/cvar, BSP v29 PVS/lightmaps/sky/water,
+    MDL v6 + SPR v1 + Z-buffered particles, QuakeC `progs.dat` v6 bytecode VM & builtins,
+    BSP hull collision & `sv_phys`, Protocol v15 codec & deterministic `.dem` playback,
+    keyboard/rebinding/mouse-look/gamepad input, menus, atomic `SAVEGAME_VERSION = 5`
+    scoped saves, WAV parsing + 3D panning + bit-exact SIMD vs scalar 48 kHz mixing,
+    UDP loopback handshake/datagrams + offline `Denied` fallback, and end-to-end
+    `QuakeEngine` execution on synthetic fixtures.
+  - Real GamePKG 0.5.x CLI pipeline: `gamepkg pack`, `gamepkg verify` (strict
+    AST & portability scanner), `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized`
+    (object-import symbol audit + native linking) all pass with zero warnings.
+- **Not yet qualified in this headless environment:**
+  - Interactive gameplay against real user-supplied Shareware/Registered `PAK0.PAK` / `PAK1.PAK`
+    (no copyrighted Quake data is included in this repository).
+  - Physical Vulkan desktop presentation, live audio output, physical mouse/gamepad
+    feel, and real LAN/WAN multiplayer interoperability.
+
+See [PLAN.md](PLAN.md) for the full milestone breakdown.
 
 Upstream engine reference: https://github.com/id-Software/Quake

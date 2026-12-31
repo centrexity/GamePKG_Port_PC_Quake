@@ -309,9 +309,9 @@ pub fn game_main() {
         }
     }
 
-    let mut boot = BootState::init(paks, render_scale as usize);
-    let iw = boot.video.width as u32;
-    let ih = boot.video.height as u32;
+    let mut engine = crate::quake::QuakeEngine::init(paks, render_scale as usize);
+    let iw = engine.video.width as u32;
+    let ih = engine.video.height as u32;
     let mut rgba: Vec<u8> = Vec::new();
     rgba.resize((iw as usize) * (ih as usize) * 4, 0u8);
     let mut overlay_rgba: Vec<u8> = Vec::new();
@@ -319,7 +319,10 @@ pub fn game_main() {
 
     let mut left_alt = false;
     let mut right_alt = false;
+    let mut left_shift = false;
+    let mut right_shift = false;
     let mut stats_visible = false;
+    let mut cursor_captured = false;
     let mut frame: u64 = 0;
     let mut tick: u64 = 0;
     let mut prev_frame_img: Option<u64> = None;
@@ -345,9 +348,10 @@ pub fn game_main() {
             Ok(w) => w,
             Err(_) => break,
         };
-        if ws.closed || boot.quit_requested {
+        if ws.closed || engine.quit_requested {
             break;
         }
+        engine.window_focused = ws.focused;
 
         let mut quit_now = false;
         let mut toggle_fs = false;
@@ -355,36 +359,61 @@ pub fn game_main() {
             let mut i: usize = 0;
             while i < events.len() {
                 let ev = events[i];
+                let mut consumed = false;
                 if ev.kind == 1 || ev.kind == 2 {
                     let down = ev.kind == 1;
-                    if ev.code == HID_LEFT_ALT {
+                    let code = ev.code & 0xffff;
+                    if code == HID_LEFT_ALT {
                         left_alt = down;
-                    } else if ev.code == HID_RIGHT_ALT {
+                    } else if code == HID_RIGHT_ALT {
                         right_alt = down;
+                    } else if code == 0xe1 {
+                        left_shift = down;
+                    } else if code == 0xe5 {
+                        right_shift = down;
                     }
                     if down {
                         let alt = left_alt || right_alt;
-                        if ev.code == HID_BACKQUOTE {
-                            stats_visible = !stats_visible;
-                        } else if ev.code == HID_F4 && alt {
+                        let shift = left_shift || right_shift;
+                        if code == HID_BACKQUOTE {
+                            if shift {
+                                engine.console.toggle();
+                            } else {
+                                stats_visible = !stats_visible;
+                            }
+                            consumed = true;
+                        } else if code == HID_F4 && alt {
                             quit_now = true;
-                        } else if ev.code == HID_ENTER && alt {
+                            consumed = true;
+                        } else if code == HID_ENTER && alt {
                             toggle_fs = true;
+                            consumed = true;
                         }
                     }
+                }
+                if !consumed {
+                    engine.handle_input_event(ev);
                 }
                 i = i + 1;
             }
         }
-        if quit_now {
+        if quit_now || engine.quit_requested {
             break;
         }
         if toggle_fs {
             let _ = crate::gamepkg::fullscreen(!ws.fullscreen);
         }
 
+        // Sync cursor visibility/lock with active gameplay vs menu/console/unfocused.
+        let want_capture = engine.wants_mouse_capture();
+        if want_capture != cursor_captured {
+            cursor_captured = want_capture;
+            let _ = crate::gamepkg::cursor_visible(!cursor_captured);
+            let _ = crate::gamepkg::cursor_locked(cursor_captured);
+        }
+
         if now_ns >= next_tick_ns {
-            boot.step_frame(1.0 / (HOST_HZ as f32));
+            engine.step_engine_frame(1.0 / (HOST_HZ as f32));
             tick = tick.wrapping_add(1);
             let step = (NS_PER_SEC + tick_rem) / HOST_HZ;
             tick_rem = (NS_PER_SEC + tick_rem) % HOST_HZ;
@@ -392,7 +421,7 @@ pub fn game_main() {
         }
 
         if ws.width > 0 && ws.height > 0 {
-            boot.video.to_rgba_slice(&mut rgba);
+            engine.video.to_rgba_slice(&mut rgba);
             if let Ok(frame_img) = crate::gamepkg::image_create(iw, ih, &rgba) {
                 let dst = fit_aspect_rect(ws.width, ws.height, widescreen);
                 let mut draws: Vec<crate::gamepkg::ImageDraw> = Vec::new();
@@ -475,6 +504,11 @@ pub fn game_main() {
         }
     }
 
+    if cursor_captured {
+        let _ = crate::gamepkg::cursor_locked(false);
+        let _ = crate::gamepkg::cursor_visible(true);
+    }
+    engine.qnet.disconnect();
     if let Some(old) = prev_frame_img {
         let _ = crate::gamepkg::image_release(old);
     }

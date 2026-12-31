@@ -168,12 +168,24 @@ Rationale:
     attenuation, looping sounds, 48 kHz stereo PCM16 resampling and SIMD (`simd_f32x8_*`)
     mixing/clamping, bit-exact SIMD vs scalar equivalence tests.
   - Verified: 17 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
-- [ ] **Milestone 6 — UDP Networking + Launch Options + Full End-to-End Verification**
+- [x] **Milestone 6 — UDP Networking + Launch Options + Full End-to-End Verification**
   - `qnet.rs`: Quake UDP control + datagram protocol over `gamepkg::network`
-    (ops 10–13) with clean offline mode when `network` is denied/unavailable.
-  - Full `dev/` test suite (`cargo test --release`), synthetic PAK boot/demo/save/
-    audio/network tests, and clean `gamepkg pack` / `gamepkg verify` /
-    `gamepkg install` / `gamepkg build com.gamepkg.quake --optimized`.
+    (ops 8, 10–13) with clean offline mode when `network` is denied/unavailable.
+  - `quake.rs` & final `runtime.rs`: Full `QuakeEngine` orchestrating boot,
+    `quake.rc`, console, menus, demo attract loop, single-player gameplay,
+    scoped saves, 48 kHz SIMD audio, UDP networking, launch options
+    (`--render-scale 1..4`, `--fullscreen`/`--windowed`, `--aspect-ratio 4:3|16:9`,
+    `--antialiasing off|fxaa|smaa`), cursor capture/release, `Alt+Enter`, `Alt+F4`,
+    and backtick stats overlay.
+  - Upgraded `dev/src/main.rs` (`quake-dev`) headless CLI (`--pak0`, `--pak1`,
+    `--scale`, `--map`, `--demo`, `--frames`, `--framehash`, `--frametimes`).
+  - Verified: 19 `dev/` unit/integration tests pass (`cargo test --release`),
+    and `gamepkg pack` / `gamepkg verify` / `gamepkg install` /
+    `gamepkg build com.gamepkg.quake --optimized` all pass cleanly.
+  - Pending manual qualification outside CI: interactive playthrough against
+    real user-supplied retail/shareware `PAK0.PAK` / `PAK1.PAK`, physical
+    Vulkan desktop frame-time/audio/controller testing, and real LAN/WAN UDP
+    interoperability against upstream WinQuake/QuakeSpasm.
 - [ ] **Future (Phase 7, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
   - Hardware Vulkan pipelines compiled from signed Slang shaders with depth + MSAA
     once qualified on a physical Vulkan desktop.

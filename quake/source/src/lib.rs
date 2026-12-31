@@ -15,6 +15,8 @@ pub mod physics;
 pub mod progs;
 pub mod protocol;
 pub mod qmath;
+pub mod qnet;
+pub mod quake;
 pub mod render;
 pub mod runtime;
 pub mod savegame;

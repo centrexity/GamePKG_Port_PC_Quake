@@ -371,6 +371,7 @@ pub enum CmdAction {
     CONNECT,
     LISTEN,
     TOGGLECONSOLE,
+    TOGGLEMENU,
     CLEAR,
     VERSION,
     BUTTON_PLUS,
@@ -464,6 +465,9 @@ pub fn classify_command(name: &str) -> CmdAction {
     }
     if ascii_eq_ignore_case(name, "toggleconsole") {
         return CmdAction::TOGGLECONSOLE;
+    }
+    if ascii_eq_ignore_case(name, "togglemenu") {
+        return CmdAction::TOGGLEMENU;
     }
     if ascii_eq_ignore_case(name, "clear") {
         return CmdAction::CLEAR;

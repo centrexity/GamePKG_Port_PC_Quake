@@ -55,6 +55,12 @@ pub mod savegame {
 pub mod sound {
     include!("../../quake/source/src/sound.rs");
 }
+pub mod qnet {
+    include!("../../quake/source/src/qnet.rs");
+}
+pub mod quake {
+    include!("../../quake/source/src/quake.rs");
+}
 pub mod overlay {
     include!("../../quake/source/src/overlay.rs");
 }
@@ -69,4 +75,5 @@ mod dev_tests {
     pub mod milestone3;
     pub mod milestone4;
     pub mod milestone5;
+    pub mod milestone6;
 }
