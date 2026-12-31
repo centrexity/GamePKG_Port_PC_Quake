@@ -18,6 +18,7 @@ pub mod qmath;
 pub mod render;
 pub mod runtime;
 pub mod savegame;
+pub mod sound;
 pub mod spr;
 pub mod video;
 pub mod wad;

@@ -163,10 +163,11 @@ Rationale:
     mouse-look, gamepad merging, interactive menus, and atomic `SAVEGAME_VERSION = 5`
     scoped save/load slots via GamePKG save grant (`file_open`/`file_write`/`file_sync`/`file_replace`).
   - Verified: 15 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
-- [ ] **Milestone 5 — 48 kHz SIMD Audio Mixer**
-  - `sound.rs`: WAV parser, spatial stereo attenuation, looping sounds, 48 kHz
-    stereo PCM16 resampling and SIMD (`simd_f32x8_*`) mixing/clamping, bit-exact
-    SIMD vs scalar equivalence tests.
+- [x] **Milestone 5 — 48 kHz SIMD Audio Mixer**
+  - `sound.rs`: WAV parser (8-bit, 16-bit, `cue ` loop points), 3D spatial stereo
+    attenuation, looping sounds, 48 kHz stereo PCM16 resampling and SIMD (`simd_f32x8_*`)
+    mixing/clamping, bit-exact SIMD vs scalar equivalence tests.
+  - Verified: 17 `dev/` unit tests pass, `gamepkg pack`/`verify`/`install`/`build --optimized` pass.
 - [ ] **Milestone 6 — UDP Networking + Launch Options + Full End-to-End Verification**
   - `qnet.rs`: Quake UDP control + datagram protocol over `gamepkg::network`
     (ops 10–13) with clean offline mode when `network` is denied/unavailable.
