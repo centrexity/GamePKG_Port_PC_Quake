@@ -90,16 +90,22 @@ Supported GamePKG launch options (CLI or `gamepkg configure-graphics` / GUI):
     atomic `SAVEGAME_VERSION = 5` scoped saves, WAV parsing + 3D panning + bit-exact SIMD
     vs scalar 48 kHz mixing, UDP loopback handshake/datagrams + offline `Denied` fallback,
     end-to-end `QuakeEngine` execution on synthetic fixtures, and 1x/2x/4x frame-time benchmarks
-    (`~0.50 ms` at `320x200`, `~1.95 ms` at `640x400`, `~7.97 ms` at `1280x800`, and
+    (`~0.22 ms` at `320x200`, `~0.74 ms` at `640x400`, `~3.27 ms` at `1280x800`, and
     `~11 us` per 16.67 ms 48 kHz 4-channel SIMD audio chunk).
+  - Headless verification against official Quake 1.06 Shareware `PAK0.PAK` (kept outside
+    the repository): real `progs.dat`, `gfx.wad`, `start`, `e1m1`, and `demo1.dem`–`demo3.dem`
+    run deterministically at 1x–4x (`1280x800` 4x means: `~6.65 ms` / `150 FPS` on 180-frame
+    `demo1`, `~6.46 ms` / `155 FPS` on `demo2`, `~5.20 ms` / `192 FPS` on `demo3`,
+    `~6.80 ms` / `147 FPS` on `e1m1`, and `~9.16 ms` / `109 FPS` on `start`), with visual
+    frame inspection confirming lightmapped BSPs, dual-layer sky, lava/water warp, MDLs,
+    viewmodel, console, and status bar.
   - Real GamePKG 0.5.x CLI pipeline: `gamepkg pack`, `gamepkg verify` (strict
     AST & portability scanner), `gamepkg install`, and `gamepkg build com.gamepkg.quake --optimized`
     (object-import symbol audit + native linking) all pass cleanly.
 - **Not yet qualified in this headless environment:**
-  - Interactive gameplay against real user-supplied Shareware/Registered `PAK0.PAK` / `PAK1.PAK`
-    (no copyrighted Quake data is included in this repository).
-  - Physical Vulkan desktop presentation, live audio output, physical mouse/gamepad
-    feel, and real LAN/WAN multiplayer interoperability.
+  - Interactive playthrough on a physical Vulkan desktop (live window presentation, live
+    audio output, physical mouse/gamepad feel) and real LAN/WAN multiplayer interoperability.
+  - Registered `PAK1.PAK` episodes 2–4 (no copyrighted Quake data is included in this repository).
 
 See [PLAN.md](PLAN.md) for the full milestone breakdown.
 

@@ -50,6 +50,7 @@ pub struct BspMipTex {
     pub height: u32,
     pub w_mask: usize,
     pub h_mask: usize,
+    pub w_shift: u32,
     pub is_pot: bool,
     pub pixels: Vec<u8>,
     pub is_sky: bool,
@@ -140,6 +141,14 @@ fn lump_slice<'a>(data: &'a [u8], lumps: &[(usize, usize); HEADER_LUMPS], id: us
     Ok(&data[ofs..ofs + len])
 }
 
+fn pot_bit_shift(dim: u32) -> u32 {
+    let mut sh: u32 = 0;
+    while sh < 16 && (1u32 << sh) < dim {
+        sh = sh + 1;
+    }
+    sh
+}
+
 fn make_checker_texture(name: &str) -> BspMipTex {
     let mut pixels: Vec<u8> = Vec::new();
     pixels.resize(16 * 16, 0u8);
@@ -159,6 +168,7 @@ fn make_checker_texture(name: &str) -> BspMipTex {
         height: 16,
         w_mask: 15,
         h_mask: 15,
+        w_shift: 4,
         is_pot: true,
         pixels: pixels,
         is_sky: false,
@@ -283,12 +293,14 @@ impl BspModel {
                             let is_sky = starts_with_ci(&tname, "sky");
                             let is_turb = tname.starts_with("*");
                             let is_pot = (tw & (tw - 1)) == 0 && (th & (th - 1)) == 0;
+                            let w_shift = if is_pot { pot_bit_shift(tw) } else { 0 };
                             textures.push(BspMipTex {
                                 name: tname,
                                 width: tw,
                                 height: th,
                                 w_mask: (tw - 1) as usize,
                                 h_mask: (th - 1) as usize,
+                                w_shift: w_shift,
                                 is_pot: is_pot,
                                 pixels: pixels,
                                 is_sky: is_sky,

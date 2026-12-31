@@ -24,6 +24,8 @@ fn main() {
     let mut frames: usize = 60;
     let mut show_hash = false;
     let mut show_times = false;
+    let mut show_profile = false;
+    let mut dump_ppm: Option<String> = None;
 
     let mut i: usize = 1;
     while i < args.len() {
@@ -59,6 +61,14 @@ fn main() {
             "--frametimes" => {
                 show_times = true;
                 i += 1;
+            }
+            "--profile" => {
+                show_profile = true;
+                i += 1;
+            }
+            "--dump-ppm" if i + 1 < args.len() => {
+                dump_ppm = Some(args[i + 1].clone());
+                i += 2;
             }
             _ => {
                 i += 1;
@@ -100,6 +110,69 @@ fn main() {
         let t0 = Instant::now();
         engine.step_engine_frame(1.0 / 60.0);
         times_us.push(t0.elapsed().as_micros());
+    }
+
+    if show_profile && engine.world.client_active && engine.world.world_bsp.is_some() {
+        let iters = 30usize;
+        let mut rgba = vec![0u8; engine.video.width * engine.video.height * 4];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            engine.video.clear(0);
+        }
+        let clear_us = t0.elapsed().as_micros() / (iters as u128);
+
+        let view_h = engine.video.height - 24 * engine.video.scale;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            engine.video.clear_zbuf_rows(view_h);
+        }
+        let zclear_us = t1.elapsed().as_micros() / (iters as u128);
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            engine.world.render_scene(&mut engine.video, &mut engine.gfx, 90.0, false);
+        }
+        let render_us = t2.elapsed().as_micros() / (iters as u128);
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            engine.world.draw_status_bar(&mut engine.video, &mut engine.gfx);
+        }
+        let sbar_us = t3.elapsed().as_micros() / (iters as u128);
+
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            engine.video.to_rgba_slice(&mut rgba);
+        }
+        let rgba_us = t4.elapsed().as_micros() / (iters as u128);
+
+        let t5 = Instant::now();
+        for _ in 0..iters {
+            engine.world.render_scene(&mut engine.video, &mut engine.gfx, 90.0, true);
+        }
+        let render_fb_us = t5.elapsed().as_micros() / (iters as u128);
+
+        println!(
+            "profile_us: clear={} zclear={} render_scene={} (fullbright={}) sbar={} to_rgba={}",
+            clear_us, zclear_us, render_us, render_fb_us, sbar_us, rgba_us
+        );
+    }
+
+    if let Some(ppm_path) = dump_ppm {
+        let w = engine.video.width;
+        let h = engine.video.height;
+        let mut rgba = vec![0u8; w * h * 4];
+        engine.video.to_rgba_slice(&mut rgba);
+        let mut ppm = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+        ppm.reserve(w * h * 3);
+        for px in rgba.chunks_exact(4) {
+            ppm.push(px[0]);
+            ppm.push(px[1]);
+            ppm.push(px[2]);
+        }
+        if let Err(e) = fs::write(&ppm_path, &ppm) {
+            eprintln!("error writing {}: {}", ppm_path, e);
+        }
     }
 
     let hash = fnv1a_32(&engine.video.frame);

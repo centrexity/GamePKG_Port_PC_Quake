@@ -44,9 +44,9 @@ use crate::protocol::{
 };
 use crate::qmath::{clamp_f32, clamp_i32, format_i32, vec3_add, vec3_ma};
 use crate::render::{
-    render_beams, render_bsp_submodel, render_bsp_world_with_scratch, render_mdl_entity,
-    render_particles, render_spr_entity, sample_light_point, Beam, CameraView, DLight,
-    LightStyleTable, Particle, RenderStats, MAX_LIGHTSTYLES,
+    render_beams, render_bsp_submodel, render_bsp_world_with_pvs, render_mdl_entity_with_scratch,
+    render_particles, render_spr_entity, sample_light_point, sphere_in_frustum, Beam, CameraView,
+    DLight, LightStyleTable, MdlScratch, Particle, RenderStats, MAX_LIGHTSTYLES,
 };
 use crate::spr::SprModel;
 use crate::video::{PaletteShift, Video, BASE_H, BASE_W};
@@ -190,11 +190,14 @@ pub struct QuakeWorld {
     pub pending_stuffed_cmds: Vec<String>,
     pub last_render_stats: RenderStats,
     pub drawn_faces_scratch: Vec<u8>,
+    pub mdl_scratch: MdlScratch,
     pub frame_dlights: Vec<DLight>,
     pub beams: Vec<Beam>,
     pub saved_parms: [f32; 16],
     pub has_saved_parms: bool,
     pub draw_viewmodel: bool,
+    pub synced_fx_models: usize,
+    pub synced_fx_sounds: usize,
 }
 
 impl QuakeWorld {
@@ -251,11 +254,14 @@ impl QuakeWorld {
             pending_stuffed_cmds: Vec::new(),
             last_render_stats: RenderStats::zero(),
             drawn_faces_scratch: Vec::new(),
+            mdl_scratch: MdlScratch::new(),
             frame_dlights: Vec::new(),
             beams: Vec::new(),
             saved_parms: [0.0; 16],
             has_saved_parms: false,
             draw_viewmodel: true,
+            synced_fx_models: 0,
+            synced_fx_sounds: 0,
         }
     }
 
@@ -335,6 +341,8 @@ impl QuakeWorld {
         }
 
         self.fx = BuiltinEffects::new();
+        self.synced_fx_models = 0;
+        self.synced_fx_sounds = 0;
         self.fx.precached_models.push(String::new());
         self.fx.precached_models.push(bsp_path.clone());
         let mut sm_fx: usize = 1;
@@ -493,21 +501,21 @@ impl QuakeWorld {
             self.centerprint_until = self.cl_time + 2.5;
         }
 
-        i = 0;
-        while i < self.fx.precached_models.len() {
-            if !self.fx.precached_models[i].is_empty() {
-                let _ = self.models.precache(&self.fx.precached_models[i], pak);
+        while self.synced_fx_models < self.fx.precached_models.len() {
+            let idx = self.synced_fx_models;
+            if !self.fx.precached_models[idx].is_empty() {
+                let _ = self.models.precache(&self.fx.precached_models[idx], pak);
             }
-            i = i + 1;
+            self.synced_fx_models = idx + 1;
         }
 
-        i = 0;
-        while i < self.fx.precached_sounds.len() {
-            let sname = self.fx.precached_sounds[i].clone();
+        while self.synced_fx_sounds < self.fx.precached_sounds.len() {
+            let idx = self.synced_fx_sounds;
+            let sname = self.fx.precached_sounds[idx].clone();
             if !sname.is_empty() && !self.has_sound(&sname) && self.sound_precache.len() < MAX_SOUNDS {
                 self.sound_precache.push(sname);
             }
-            i = i + 1;
+            self.synced_fx_sounds = idx + 1;
         }
 
         i = 0;
@@ -1438,7 +1446,7 @@ impl QuakeWorld {
         );
 
         let mut stats = RenderStats::zero();
-        video.clear_zbuf();
+        video.clear_zbuf_rows(view_h);
         self.rebuild_frame_dlights();
 
         if let Some(bsp) = &self.world_bsp {
@@ -1488,17 +1496,21 @@ impl QuakeWorld {
                 video.shift = PaletteShift::none();
             }
 
-            render_bsp_world_with_scratch(
+            let view_leaf = bsp.point_in_leaf(cam_org);
+            let pvs = bsp.leaf_pvs(view_leaf);
+
+            render_bsp_world_with_pvs(
                 video,
                 &cam,
                 bsp,
+                &pvs,
                 &self.lightstyles,
                 &self.frame_dlights,
                 &mut self.drawn_faces_scratch,
                 &mut stats,
             );
 
-            // Render static entities using live R_LightPoint ambient sampling.
+            // Render static entities using frustum + PVS culling and live R_LightPoint ambient sampling.
             let mut si: usize = 0;
             while si < self.static_entities.len() {
                 let st = &self.static_entities[si];
@@ -1506,26 +1518,40 @@ impl QuakeWorld {
                 if midx > 0 && midx < self.models.models.len() {
                     match &self.models.models[midx] {
                         CachedModel::MDL(mdl) => {
-                            let amb = sample_light_point(
-                                bsp,
-                                &self.lightstyles,
-                                &self.frame_dlights,
-                                st.origin,
-                            );
-                            render_mdl_entity(
-                                video,
-                                &cam,
-                                mdl,
-                                st.origin,
-                                st.angles,
-                                st.frame as usize,
-                                st.skin as usize,
-                                amb,
-                                &mut stats,
-                            );
+                            let rad = if mdl.boundingradius > 32.0 {
+                                mdl.boundingradius + 16.0
+                            } else {
+                                48.0
+                            };
+                            if sphere_in_frustum(&cam, st.origin, rad)
+                                && entity_in_pvs(bsp, &pvs, st.origin, 24.0)
+                            {
+                                let amb = sample_light_point(
+                                    bsp,
+                                    &self.lightstyles,
+                                    &self.frame_dlights,
+                                    st.origin,
+                                );
+                                render_mdl_entity_with_scratch(
+                                    video,
+                                    &cam,
+                                    mdl,
+                                    st.origin,
+                                    st.angles,
+                                    st.frame as usize,
+                                    st.skin as usize,
+                                    amb,
+                                    &mut self.mdl_scratch,
+                                    &mut stats,
+                                );
+                            }
                         }
                         CachedModel::SPR(spr) => {
-                            render_spr_entity(video, &cam, spr, st.origin, st.frame as usize, &mut stats);
+                            if sphere_in_frustum(&cam, st.origin, 48.0)
+                                && entity_in_pvs(bsp, &pvs, st.origin, 16.0)
+                            {
+                                render_spr_entity(video, &cam, spr, st.origin, st.frame as usize, &mut stats);
+                            }
                         }
                         CachedModel::BSP_SUBMODEL(sub) => {
                             render_bsp_submodel(
@@ -1545,7 +1571,7 @@ impl QuakeWorld {
                 si = si + 1;
             }
 
-            // Render active dynamic entities (skipping viewentity itself) using R_LightPoint.
+            // Render active dynamic entities (skipping viewentity itself) with frustum + PVS culling.
             let mut ei: usize = 1;
             while ei < self.entities.len() {
                 let ce = &self.entities[ei];
@@ -1554,26 +1580,40 @@ impl QuakeWorld {
                     if midx > 0 && midx < self.models.models.len() {
                         match &self.models.models[midx] {
                             CachedModel::MDL(mdl) => {
-                                let amb = sample_light_point(
-                                    bsp,
-                                    &self.lightstyles,
-                                    &self.frame_dlights,
-                                    ce.origin,
-                                );
-                                render_mdl_entity(
-                                    video,
-                                    &cam,
-                                    mdl,
-                                    ce.origin,
-                                    ce.angles,
-                                    ce.frame as usize,
-                                    ce.skin as usize,
-                                    amb,
-                                    &mut stats,
-                                );
+                                let rad = if mdl.boundingradius > 32.0 {
+                                    mdl.boundingradius + 16.0
+                                } else {
+                                    48.0
+                                };
+                                if sphere_in_frustum(&cam, ce.origin, rad)
+                                    && entity_in_pvs(bsp, &pvs, ce.origin, 24.0)
+                                {
+                                    let amb = sample_light_point(
+                                        bsp,
+                                        &self.lightstyles,
+                                        &self.frame_dlights,
+                                        ce.origin,
+                                    );
+                                    render_mdl_entity_with_scratch(
+                                        video,
+                                        &cam,
+                                        mdl,
+                                        ce.origin,
+                                        ce.angles,
+                                        ce.frame as usize,
+                                        ce.skin as usize,
+                                        amb,
+                                        &mut self.mdl_scratch,
+                                        &mut stats,
+                                    );
+                                }
                             }
                             CachedModel::SPR(spr) => {
-                                render_spr_entity(video, &cam, spr, ce.origin, ce.frame as usize, &mut stats);
+                                if sphere_in_frustum(&cam, ce.origin, 48.0)
+                                    && entity_in_pvs(bsp, &pvs, ce.origin, 16.0)
+                                {
+                                    render_spr_entity(video, &cam, spr, ce.origin, ce.frame as usize, &mut stats);
+                                }
                             }
                             CachedModel::BSP_SUBMODEL(sub) => {
                                 render_bsp_submodel(
@@ -1607,7 +1647,7 @@ impl QuakeWorld {
                             cam_org,
                         )
                         .max(0.35);
-                        render_mdl_entity(
+                        render_mdl_entity_with_scratch(
                             video,
                             &cam,
                             mdl,
@@ -1616,6 +1656,7 @@ impl QuakeWorld {
                             wframe,
                             0,
                             amb,
+                            &mut self.mdl_scratch,
                             &mut stats,
                         );
                     }
@@ -1755,6 +1796,23 @@ fn draw_sbar_num(video: &mut Video, gfx: &mut GfxCache, x: i32, y: i32, val: i32
         cx = cx + 24;
         i = i + 1;
     }
+}
+
+fn entity_in_pvs(bsp: &BspModel, pvs: &[u8], origin: [f32; 3], z_probe: f32) -> bool {
+    if bsp.leafs.is_empty() || pvs.is_empty() {
+        return true;
+    }
+    let l0 = bsp.point_in_leaf(origin);
+    if l0 == 0 || BspModel::pvs_leaf_visible(pvs, l0) {
+        return true;
+    }
+    if z_probe > 0.0 {
+        let l1 = bsp.point_in_leaf([origin[0], origin[1], origin[2] + z_probe]);
+        if l1 == 0 || BspModel::pvs_leaf_visible(pvs, l1) {
+            return true;
+        }
+    }
+    false
 }
 
 fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {

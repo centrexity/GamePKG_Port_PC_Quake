@@ -150,6 +150,16 @@ impl Video {
         self.zbuf.fill(0.0f32);
     }
 
+    pub fn clear_zbuf_rows(&mut self, rows: usize) {
+        let count = rows.saturating_mul(self.width);
+        let lim = if count < self.zbuf.len() {
+            count
+        } else {
+            self.zbuf.len()
+        };
+        self.zbuf[..lim].fill(0.0f32);
+    }
+
     // Lookup shaded palette color through Quake's 64-level colormap (0 = brightest, 63 = darkest).
     pub fn shade_color(&self, texel: u8, light_level: usize) -> u8 {
         let lvl = if light_level >= COLORMAP_LEVELS {
@@ -183,71 +193,122 @@ impl Video {
         let mut dy: usize = 0;
         while dy < s {
             let row = (by + dy) * stride + bx;
-            let mut dx: usize = 0;
-            while dx < s {
-                if row + dx < self.frame.len() {
-                    self.frame[row + dx] = color;
-                }
-                dx = dx + 1;
+            if row + s <= self.frame.len() {
+                self.frame[row..row + s].fill(color);
             }
             dy = dy + 1;
         }
     }
 
     pub fn draw_fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u8) {
-        let mut py = y;
-        while py < y + h {
-            let mut px = x;
-            while px < x + w {
-                self.put_virtual_pixel(px, py, color);
-                px = px + 1;
+        let x0 = clamp_i32(x, 0, BASE_W as i32) as usize;
+        let x1 = clamp_i32(x + w, 0, BASE_W as i32) as usize;
+        let y0 = clamp_i32(y, 0, BASE_H as i32) as usize;
+        let y1 = clamp_i32(y + h, 0, BASE_H as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let s = self.scale;
+        let sx0 = x0 * s;
+        let sx1 = x1 * s;
+        let sy0 = y0 * s;
+        let sy1 = y1 * s;
+        let stride = self.width;
+        let mut sy = sy0;
+        while sy < sy1 {
+            let row = sy * stride;
+            if row + sx1 <= self.frame.len() {
+                self.frame[row + sx0..row + sx1].fill(color);
             }
-            py = py + 1;
+            sy = sy + 1;
         }
     }
 
     pub fn draw_pic(&mut self, x: i32, y: i32, pic: &QPic, transparent: bool) {
         let pw = pic.width as i32;
         let ph = pic.height as i32;
-        let mut py: i32 = 0;
-        while py < ph {
-            let dy = y + py;
-            if dy >= 0 && dy < (BASE_H as i32) {
-                let row_ofs = (py as usize) * (pic.width as usize);
-                let mut px: i32 = 0;
-                while px < pw {
-                    let dx = x + px;
-                    if dx >= 0 && dx < (BASE_W as i32) {
-                        let c = pic.pixels[row_ofs + (px as usize)];
-                        if !transparent || c != TRANSPARENT_COLOR {
-                            self.put_virtual_pixel(dx, dy, c);
-                        }
-                    }
-                    px = px + 1;
-                }
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+        let vx0 = if x < 0 { 0 } else { x };
+        let vy0 = if y < 0 { 0 } else { y };
+        let vx1 = if x + pw > (BASE_W as i32) { BASE_W as i32 } else { x + pw };
+        let vy1 = if y + ph > (BASE_H as i32) { BASE_H as i32 } else { y + ph };
+        if vx0 >= vx1 || vy0 >= vy1 {
+            return;
+        }
+        let s = self.scale;
+        let stride = self.width;
+        let src_w = pic.width as usize;
+        let mut dy = vy0;
+        while dy < vy1 {
+            let py = (dy - y) as usize;
+            let src_row_base = py * src_w;
+            if src_row_base + src_w > pic.pixels.len() {
+                break;
             }
-            py = py + 1;
+            let src_row = &pic.pixels[src_row_base..src_row_base + src_w];
+            let dst_y0 = (dy as usize) * s;
+            let mut ry: usize = 0;
+            while ry < s {
+                let row_start = (dst_y0 + ry) * stride;
+                if row_start + stride <= self.frame.len() {
+                    let dst_row = &mut self.frame[row_start..row_start + stride];
+                    let mut dx = vx0;
+                    while dx < vx1 {
+                        let c = src_row[(dx - x) as usize];
+                        if !transparent || c != TRANSPARENT_COLOR {
+                            let bx = (dx as usize) * s;
+                            let mut rx: usize = 0;
+                            while rx < s {
+                                dst_row[bx + rx] = c;
+                                rx = rx + 1;
+                            }
+                        }
+                        dx = dx + 1;
+                    }
+                }
+                ry = ry + 1;
+            }
+            dy = dy + 1;
         }
     }
 
     pub fn draw_pic_scaled_fullscreen(&mut self, pic: &QPic, max_h: i32) {
-        let dst_h = if max_h > (BASE_H as i32) {
-            BASE_H as i32
-        } else {
-            max_h
-        };
-        let mut y: i32 = 0;
+        if pic.width == 0 || pic.height == 0 || pic.pixels.is_empty() {
+            return;
+        }
+        let dst_h = clamp_i32(max_h, 0, BASE_H as i32) as usize;
+        let s = self.scale;
+        let stride = self.width;
+        let src_w = pic.width as usize;
+        let mut y: usize = 0;
         while y < dst_h {
             let sy = ((y as u32) * pic.height) / (BASE_H as u32);
-            let row_ofs = (sy as usize) * (pic.width as usize);
-            let mut x: i32 = 0;
-            while x < (BASE_W as i32) {
-                let sx = ((x as u32) * pic.width) / (BASE_W as u32);
-                let idx = row_ofs + (sx as usize);
-                if idx < pic.pixels.len() {
-                    self.put_virtual_pixel(x, y, pic.pixels[idx]);
+            let row_ofs = (sy as usize) * src_w;
+            if row_ofs + src_w <= pic.pixels.len() {
+                let src_row = &pic.pixels[row_ofs..row_ofs + src_w];
+                let dst_y0 = y * s;
+                let mut ry: usize = 0;
+                while ry < s {
+                    let row_start = (dst_y0 + ry) * stride;
+                    if row_start + stride <= self.frame.len() {
+                        let dst_row = &mut self.frame[row_start..row_start + stride];
+                        let mut x: usize = 0;
+                        while x < BASE_W {
+                            let sx = (((x as u32) * pic.width) / (BASE_W as u32)) as usize;
+                            let c = src_row[sx];
+                            let bx = x * s;
+                            let mut rx: usize = 0;
+                            while rx < s {
+                                dst_row[bx + rx] = c;
+                                rx = rx + 1;
+                            }
+                            x = x + 1;
+                        }
+                    }
+                    ry = ry + 1;
                 }
-                x = x + 1;
             }
             y = y + 1;
         }

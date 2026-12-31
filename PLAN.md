@@ -234,10 +234,25 @@ Rationale:
   - **Verified:** 31/31 `dev/` unit, exactness, gameplay & benchmark tests pass
     (`cargo test --release`), and `gamepkg pack` / `gamepkg verify` / `gamepkg install` /
     `gamepkg build com.gamepkg.quake --optimized` all pass cleanly.
-  - Pending manual qualification outside CI: interactive playthrough against
-    real user-supplied retail/shareware `PAK0.PAK` / `PAK1.PAK`, physical
-    Vulkan desktop frame-time/audio/controller testing, and real LAN/WAN UDP
-    interoperability against upstream WinQuake/QuakeSpasm.
-- [ ] **Future (Phase 9, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
+- [x] **Milestone 9 — Official Shareware `PAK0.PAK` Verification & 4x (`1280x800`) Optimization Pass**
+  - **Shareware verification (tested externally outside Git with official Quake 1.06 Shareware `PAK0.PAK`, SHA-256 `35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af`):**
+    - Verified real `progs.dat`, `gfx.wad`, `maps/start.bsp`, `maps/e1m1.bsp`, and `demo1.dem`–`demo3.dem` (`e1m3`/`e1m4`/`e1m6`) boot, simulate, render, and mix 48 kHz audio deterministically (`framehash` bit-exact across runs), with visual inspection confirming BSP lightmaps, dual-layer sky, lava warp, status bar, console, viewmodel, and Gouraud MDLs at 2x and 4x.
+    - Added `--dump-ppm PATH` and `--profile` subsystem breakdown options to `dev/src/main.rs` (`quake-dev`, dev harness only).
+  - **4x (`1280x800`) rendering & runtime optimizations (`bsp.rs`, `render.rs`, `world.rs`, `video.rs`):**
+    - **5-plane camera frustum culling (`CameraView`, `aabb_in_frustum`, `sphere_in_frustum`):** Added normalized inward left/right/top/bottom frustum planes on BSP nodes, BSP leaves, brush submodels, MDLs, and sprites.
+    - **Entity PVS + frustum culling & vertex caching (`world.rs`, `render.rs`):** Shared single-pass camera PVS across world BSP and static/dynamic entities before `sample_light_point`, added `MdlScratch` vertex-transform cache, 2D screen-space clockwise back-face culling, and 2D screen-bounds rejection (cutting `e1m1` `mdl_tris` from `9,038` to `22`, `start` from `6,009` to `723`, and `demo1` from `4,626` to `637`).
+    - **16.16 fixed-point BSP/MDL/sky/turb spans & branchless 4-way unrolled inner loops (`render.rs`, `bsp.rs`):** Precomputed power-of-two `w_shift` and `tex_mask`, switched BSP/MDL/sky/turb span loops to 16.16 fixed-point stepping with endpoint-only bilinear lightmap & sky sampling (`sample_baked_lightmap_f32`, `sky_uv_for_world`), `span_z_classify` (all-occluded skip / partial / branchless 4-way unrolled all-visible path), 32-pixel spans at 2x–4x, incremental scanline edge walking, `18x18` (`MAX_LM_DIM = 18`) authentic lightmap grid with single-style fast baking, and unclipped `all_in` BSP face fast path.
+    - **2D / zbuf / precache hot paths (`video.rs`, `world.rs`):** Added `clear_zbuf_rows(view_h)` skipping the status-bar rows, row-sliced scaled 2D drawing (`draw_fill`, `draw_pic`, `draw_pic_scaled_fullscreen`), and O(new) `synced_fx_models`/`synced_fx_sounds` cursors in `drain_fx`.
+  - **Measured 4x (`1280x800`) speedup on real Shareware `PAK0.PAK` (`dev/target/release/quake-dev`):**
+    - `demo1` (60f `e1m3` -> 180f `e1m3`/`e1m4`/`e1m6`): `21,688 us` -> **`7,188 us`** (60f mean, **3.02x faster**; 180f mean **`6,651 us` / 150 FPS**, steady `render_scene` **`5,897 us` / 170 FPS**)
+    - `demo2` (120f `e1m4`): mean **`6,462 us` (155 FPS)**, p95 `8,355 us`
+    - `demo3` (120f `e1m4`): mean **`5,200 us` (192 FPS)**, p95 `6,906 us`
+    - `map start` (60f): `23,203 us` -> **`9,158 us` (109 FPS, 2.53x faster)**, p95 `9,764 us`
+    - `map e1m1` (60f): `22,579 us` -> **`6,799 us` (147 FPS, 3.32x faster)**, p95 `7,182 us` (`render_scene` **`6,182 us` / 162 FPS**)
+    - Synthetic `milestone7_exact_opt` 4x benchmark: `7,972 us` -> **`3,273 us` (305 FPS, 2.44x faster)** (`1x`: `221 us`, `2x`: `735 us`).
+  - Pending manual qualification outside CI: interactive playthrough on a physical
+    Vulkan desktop (live window presentation, audio output, mouse/gamepad feel)
+    and real LAN/WAN UDP interoperability against upstream WinQuake/QuakeSpasm.
+- [ ] **Future (Phase 10, post-parity) — Optional Vulkan Slang `native_runtime.graphics` Backend**
   - Hardware Vulkan pipelines compiled from signed Slang shaders with depth + MSAA
     once qualified on a physical Vulkan desktop.
